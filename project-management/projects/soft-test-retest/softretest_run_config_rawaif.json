@@ -1,0 +1,40 @@
+{
+  "_doc": [
+    "Identical to softretest_run_config.json except aif_mode: raw (the AIF ROI curve, not its fit)."
+  ],
+  "backend": "gpufit",
+  "write_xls": false,
+  "aif_mode": "raw",
+  "dynamic_files": [
+    "dce/*_desc-hmc_DCE.nii.gz"
+  ],
+  "aif_files": [
+    "dce/*_label-AIF_T1map.nii*"
+  ],
+  "roi_files": [
+    "anat/*_space-DCEref_desc-brain_mask.nii*"
+  ],
+  "t1map_files": [
+    "anat/*_space-DCEref_T1map.nii*"
+  ],
+  "noise_files": [],
+  "drift_files": [],
+  "model_flags": {
+    "tofts": 0,
+    "ex_tofts": 0,
+    "patlak": 1,
+    "tissue_uptake": 0,
+    "two_cxm": 0,
+    "fxr": 0,
+    "auc": 0,
+    "nested": 0,
+    "FXL_rr": 0
+  },
+  "stage_overrides": {
+    "stage_b_mode": "real",
+    "stage_d_mode": "real",
+    "write_qof_maps": true,
+    "start_t": 2,
+    "snr_filter": 1
+  }
+}

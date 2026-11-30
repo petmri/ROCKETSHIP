@@ -43,6 +43,12 @@ Larger feature requests should be logged in `project-management/projects/feature
       pre-registration decisions, and the preprocessing proposals. Plan, proposals and
       status in
       `project-management/projects/test-retest-validation/test_retest_validation.md`.
+- [ ] Soft test-retest on routine repeat scans (USC-PPG, about two years apart): a standing
+      tool for judging AIF methods and processing options by paired wSD² difference, with
+      ICC and age-correlation guards and a development / held-out split. Code, tests and a
+      smoke run exist (2026-11-30). Open: the AutoAIF `steady_state` and manual-mask arms,
+      the pre-registration decisions, and the development runs. Plan and status in
+      `project-management/projects/soft-test-retest/soft_test_retest.md`.
 
 ### 4. Modeling and Workflow Follow-Ups
 - [ ] Decide whether to gate `2cxm` Fp reporting on frame rate and/or fit quality. Fp is

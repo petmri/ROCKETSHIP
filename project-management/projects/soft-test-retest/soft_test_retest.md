@@ -1,0 +1,140 @@
+# Soft Test-Retest on Routine Repeat Scans (USC-PPG)
+
+## Goal
+A standing tool for judging any change to DCE processing (an AIF method, a preprocessing
+option, a fit setting) by how repeatable it makes Ktrans and vp across routine repeat scans.
+It turns "this AIF looks better" into "this AIF lowers the measurement variance of
+white-matter Ktrans by X, without flattening real differences between subjects".
+
+It complements the same-day test-retest study (`../test-retest-validation/`), which has
+two scans days apart on RIDER and QIN. Here the scans are routine repeat visits of the
+USC-PPG cohort, a median of about two years apart, sometimes at another site.
+
+## Where the work lives
+- **This folder (git, ROCKETSHIP branch `testretest-3rater`)**: this plan, `prereg.json`,
+  the run configs, and the USC-PPG session-table adapter.
+- **Code**: `python/repeatability.py` (statistics, shared with the same-day study),
+  `python/softretest_study.py` (pairing, split, analysis, report),
+  `run_softretest_derive_arm.py` (one AIF arm from a base run), `run_testretest_fits.py`
+  (fits, shared), `run_softretest.py` (pairs, collect, analyse, selfcheck).
+- **`bids_ppg/derivatives/rocketship-softretest/` on the USC-PPG share**: arm inputs, fits,
+  tables, reports, and everything that names a subject. Subject IDs never go in git.
+- **AutoAIF** (`docs/data_inventory.md`, `tools/`): the USC-PPG session inventory and case
+  lists this study reads. AIF methods to compare come from AutoAIF; the AIF-error project
+  that will use this tool is AutoAIF `docs/population_aif_shrinkage.md`.
+- **Results and decisions**: eLabFTW (team VELA), Project "USC-PPG soft test-retest".
+
+## What changes when the scans are years apart
+Within-subject difference = measurement error + **real change** (ageing, disease,
+treatment) + acquisition change (site, scanner software, protocol, contrast agent).
+
+1. **Compare arms by the paired difference in within-subject variance**,
+   `wSD²(arm) − wSD²(reference)`, on the same pairs. Every arm is fitted to the same scans,
+   so the real change is shared and its variance cancels in the difference. It does not
+   cancel in the ratio `wSD(arm)/wSD(reference)`, which it pulls toward 1; the ratio is
+   reported but is not the decision statistic.
+2. **Remove the mean change before computing wSD** (`wSD_centered`). A cohort-wide drift is
+   not measurement error. The mean change per year is reported separately; an arm that
+   moves it is suspect.
+3. **Guard against flattening.** An arm can lower wSD by making all subjects alike (one
+   population AIF for everyone is the extreme). Every arm also reports ICC(2,1) and the
+   first session's Spearman correlation with age, and contrasts report `ICC_diff` and
+   `rho_age_diff` with intervals. A "better" arm must not lose either.
+4. **Pair classes are kept apart.** `same_protocol`: consecutive sessions at the same site
+   with the same protocol, the soft test-retest proper. `cross_site`: consecutive sessions at
+   different sites, a site-reproducibility check (97 USC-PPG subjects have one). By default a
+   pair whose contrast agent (relaxivity) changed is dropped.
+5. **Tune on development subjects, report on held-out.** Subjects are split once, per
+   first-session protocol. `analyse --mode development` reads only development pairs and is
+   for choosing arms. `--mode held_out` is refused until `prereg.json` is complete and
+   signed off.
+
+Intervals are percentile bootstraps over subjects, stratified by protocol. All contrasts use
+only subjects every compared arm has.
+
+## Arms
+An **arm** is one processing variant fitted to the same scans. AIF arms share the base run's
+preprocessing (`dceprep-multihance_fix`) and differ only in the AIF mask, and optionally the
+baseline end: `run_softretest_derive_arm.py` links the base files and writes the arm's mask
+and AIF T1 map. Fits read the motion-corrected, **unmasked** series `desc-hmc_DCE`, so an
+AIF anywhere in the field of view has signal. The production fits used the brain-or-AIF-masked,
+z-normalized `desc-bfcz_DCE`, so none of these arms reproduces the production Ktrans maps.
+The reference is the same fit with the production AIF mask.
+
+Fit settings follow the production run where the Python pipeline has the same setting
+(`softretest_run_config.json`): fitted AIF, Patlak, first frame dropped, AIF SNR filter 1,
+hematocrit 0.45, AIF T1 from the T1 map, relaxivity from the raw sidecar.
+
+| Arm | AIF mask | Config | Status |
+|---|---|---|---|
+| `autoaif-top20` (reference) | production `desc-AIFtopvoxels_mask` (always top 20; AutoAIF bug, petmri/AutoAIF#12) | fitted AIF | smoke-tested |
+| `autoaif-top20-rawaif` | same | `aif_mode: raw` | smoke-tested |
+| `autoaif-fixed` | production float mask re-selected with the PR #12 rule (top 20 only if all > 0.9, else top 5) | fitted | to build |
+| `autoaif-ss-{top20,square,square_fitness}` | AutoAIF `steady_state` branch, weights `AI_training/weights/cosine_swa` (SWA), each `--roi_method` | fitted | to build (needs AutoAIF inference on `desc-hmc_DCE`) |
+| `autoaif-ss-baseline` | best of the above, plus AutoAIF's predicted baseline end (`_steady_state.json`) | fitted | to build |
+| `manual` | `dceprep-manualAIF*` masks, where they exist | fitted | to build; check the grid |
+
+Processing arms (preprocessing options, fit settings) use `run_testretest_fits.py` with
+another config, or `run_testretest_processing_variance.py`; preprocessing variants need their
+own DCEPrep run as the base.
+
+**Leakage.** The `steady_state` weights were trained on USC-PPG manual masks. Compare
+AutoAIF arms on subjects outside that training set as well as on all subjects
+(`AI_training/weights/cosine_swa/test_set.txt` lists the network's test split).
+
+## Data (2026-11-30)
+- Sessions: AutoAIF case list `analyzable` (893 sessions). Session table from
+  `build_session_table_uscppg.py`: subject, session, days since the subject's first session,
+  site, protocol, age, relaxivity. No absolute dates.
+- Pairs with the placeholder rules (0.25–3 years, no agent change): **91 same_protocol**
+  (SIE16 53, GE10 37, GE16 1) and **53 cross_site**. Median interval 2.0 and 2.2 years.
+  35 candidate pairs fell outside the interval window, 28 changed agent, and 7 changed
+  protocol at the same site (`pairs_log.tsv`).
+- Split (placeholder, half): 42 + 27 development, 49 + 26 held-out pairs.
+- CCIR (SIE08) has no repeat sessions, so it contributes nothing here.
+
+## Running it
+```bash
+# session table and pairs (metadata only)
+python project-management/projects/soft-test-retest/build_session_table_uscppg.py \
+  --inventory $BIDS/derivatives/autoaif-population/inventory/session_inventory.tsv \
+  --out $SOFT/soft/session_table.tsv
+python run_softretest.py pairs --sessions-table $SOFT/soft/session_table.tsv \
+  --eligible $BIDS/derivatives/autoaif-population/case_lists/case_lists.json:analyzable \
+  --out $SOFT/soft/pairs.tsv
+# one AIF arm, then its fit (commit first: the fit runner refuses a dirty checkout)
+python run_softretest_derive_arm.py --arm autoaif-top20 \
+  --base-run $BIDS/derivatives/dceprep-multihance_fix \
+  --mask-pattern 'dce/*_desc-AIFtopvoxels_mask.nii*' \
+  --sessions $SOFT/soft/lists/<list>.txt --out $SOFT/inputs/autoaif-top20
+python run_testretest_fits.py --dceprep-run $SOFT/inputs/autoaif-top20 \
+  --staged-root $BIDS/sourcedata/raw --output-root $SOFT/fits/autoaif-top20 \
+  --config project-management/projects/soft-test-retest/softretest_run_config.json \
+  --sessions-file $SOFT/soft/lists/<list>.txt
+# tables and the development analysis
+python run_softretest.py collect --out $SOFT/soft/tables \
+  --arm autoaif-top20=$SOFT/fits/autoaif-top20=$SOFT/inputs/autoaif-top20 --arm ...
+python run_softretest.py analyse --mode development --tables $SOFT/soft/tables \
+  --pairs $SOFT/soft/pairs.tsv --reference-arm autoaif-top20 --out $SOFT/soft/reports/<date>
+```
+`$BIDS` = `/media/network_mriphysics/USC-PPG/bids_ppg`, `$SOFT` =
+`$BIDS/derivatives/rocketship-softretest`. A session fits in about 8 s on the RTX 5090.
+
+## Decisions for `prereg.json` (before held_out)
+- Reference arm and primary endpoint. Proposal: `autoaif-top20`; Patlak WM Ktrans,
+  `same_protocol`.
+- Pairing window. Proposal: 0.25–3 years, which keeps 91 same-protocol pairs. Of the 36
+  candidate pairs it rejects, 28 are 3–5 years apart and 8 more than 5; none is under
+  0.25 years. Widening to 5 years adds at most 28, across both classes.
+- Contrast-agent changes: drop (proposal) or keep as their own class.
+- QC exclusions: motion, AIF fit adjusted R², QoF-reliable fraction.
+- Development fraction and seed. Proposal: one half, so each side has about 45
+  same-protocol pairs.
+- Confidence level (0.95 proposed) and what counts as a better arm. Proposal:
+  `wSD2_diff` upper limit below 0, and `ICC_diff` and `rho_age_diff` lower limits not below
+  pre-set margins.
+
+## Status
+- 2026-11-30: code, tests (71 passing) and a smoke run on six development pairs, both
+  smoke arms, from an uncommitted checkout. The smoke checked the plumbing only; six pairs
+  give no result.

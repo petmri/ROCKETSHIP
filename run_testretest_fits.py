@@ -123,6 +123,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Run config template.")
     parser.add_argument("--subject", action="append", default=[], help="Only this subject (repeatable).")
     parser.add_argument("--session", action="append", default=[], help="Only this session (repeatable).")
+    parser.add_argument(
+        "--sessions-file",
+        help="Only these sessions: file.txt (sub-X/ses-Y lines) or case_lists.json:<list>.",
+    )
     parser.add_argument("--skip-existing", action="store_true", help="Skip sessions the manifest already lists as ok.")
     parser.add_argument("--allow-dirty", action="store_true", help="Run from a checkout with uncommitted changes.")
     parser.add_argument(
@@ -154,6 +158,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         p for p in sessions
         if (not args.subject or p.parent.name in args.subject) and (not args.session or p.name in args.session)
     ]
+    if args.sessions_file:
+        import softretest_study
+
+        wanted = set(softretest_study.read_session_list(args.sessions_file))
+        sessions = [p for p in sessions if (p.parent.name, p.name) in wanted]
     print(f"ROCKETSHIP {identity.get('version')} {revision}; {len(sessions)} sessions from {dceprep_run}")
     for i, session_dir in enumerate(sessions, 1):
         key = (session_dir.parent.name, session_dir.name)

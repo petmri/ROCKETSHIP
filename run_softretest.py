@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Soft (longitudinal) test-retest: pair sessions, collect ROI medians per arm, analyse.
+
+    # 1. pairs from a session table (subject, session, days, site, protocol, age, relaxivity)
+    run_softretest.py pairs --sessions-table soft/session_table.tsv --prereg <prereg.json> \\
+        --eligible <case_lists.json>:analyzable --out soft/pairs.tsv
+
+    # 2. one tidy table of ROI medians; repeat --arm name=<fits root>=<arm inputs root>
+    run_softretest.py collect --out soft/tables \\
+        --arm autoaif-top20=fits/autoaif-top20=inputs/autoaif-top20
+
+    # 3. the analysis: development subjects while choosing arms; held_out once, at the end
+    run_softretest.py analyse --mode development --tables soft/tables --pairs soft/pairs.tsv \\
+        --prereg <prereg.json> --out soft/reports/<date>
+
+    # code check on generated data with known answers
+    run_softretest.py selfcheck
+
+Plan: project-management/projects/soft-test-retest/soft_test_retest.md
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+REPO_ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(REPO_ROOT / "python"))
+
+import softretest_study as ss  # noqa: E402
+import testretest_study as ts  # noqa: E402
+import version  # noqa: E402
+
+DEFAULT_PREREG = REPO_ROOT / "project-management/projects/soft-test-retest/prereg.json"
+SOFT_REGIONS = {
+    "WM": "anat/*_space-DCEref_label-WM_mask.nii*",
+    "GM": "anat/*_space-DCEref_label-GM_mask.nii*",
+}
+SOFT_FIT_ROI = "anat/*_space-DCEref_desc-brain_mask.nii*"
+
+
+def cmd_pairs(args: argparse.Namespace) -> int:
+    prereg = ts.load_prereg(args.prereg)
+    used: List[str] = []
+    rule = {k: ss.decision(prereg, f"pairing.{k}", "development", used)
+            for k in ("min_years", "max_years", "allow_relaxivity_change")}
+    sessions = ss.read_tsv(args.sessions_table)
+    eligible = ss.read_session_list(args.eligible) if args.eligible else None
+    pairs, log = ss.build_pairs(sessions, eligible=eligible, **rule)
+    fraction = ss.decision(prereg, "split.development_fraction", "development", used)
+    seed = ss.decision(prereg, "split.seed", "development", used)
+    ss.assign_split(pairs, float(fraction), int(seed))
+    ss.write_tsv(args.out, pairs, ss.PAIR_COLUMNS)
+    ss.write_tsv(args.out.with_name(args.out.stem + "_log.tsv"), log, ("subject", "pair_class", "reason"))
+    counts: Dict[str, int] = {}
+    for pair in pairs:
+        key = f"{pair['pair_class']}/{pair['split']}"
+        counts[key] = counts.get(key, 0) + 1
+    print(json.dumps({"pairs": counts, "placeholders": used}, indent=1))
+    return 0
+
+
+def cmd_collect(args: argparse.Namespace) -> int:
+    rows: List[Dict[str, Any]] = []
+    qc: List[Dict[str, Any]] = []
+    problems: List[str] = []
+    for spec in args.arm:
+        name, fit_root, inputs_root = spec.split("=", 2)
+        r, q, p = ts.collect_arm(
+            Path(fit_root), Path(inputs_root), pipeline=name, rater="auto",
+            regions=SOFT_REGIONS, fit_roi=SOFT_FIT_ROI, model_parameters={"patlak": ("Ktrans", "vp")},
+        )
+        rows += r
+        qc += q
+        problems += p
+        print(f"{name}: {len({(x['subject'], x['session']) for x in r})} sessions, {len(p)} problems")
+    args.out.mkdir(parents=True, exist_ok=True)
+    ts.write_table(args.out / "roi_medians.csv", rows, ts.TABLE_COLUMNS)
+    ts.write_table(args.out / "session_qc.csv", qc, ts.SESSION_QC_COLUMNS)
+    (args.out / "collect_problems.txt").write_text("\n".join(problems) + "\n", encoding="utf-8")
+    (args.out / "provenance.json").write_text(json.dumps({
+        "written": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "rocketship": version.build_identity(), "arms": args.arm,
+    }, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+def cmd_analyse(args: argparse.Namespace) -> int:
+    prereg = ts.load_prereg(args.prereg)
+    if args.mode == "held_out":
+        ss.require_held_out(prereg)
+    used: List[str] = []
+    pairs = ss.read_tsv(args.pairs)
+    if args.mode == "synthetic":
+        rows = ss.synthetic_rows(pairs, {"reference": 0.6, "better": 0.3, "worse": 0.9}, seed=1)
+        reference = "reference"
+        qc: List[Dict[str, Any]] = []
+    else:
+        pairs = [p for p in pairs if p["split"] == args.mode]
+        rows = ts.read_roi_table(args.tables / "roi_medians.csv")
+        qc = ts.read_table(args.tables / "session_qc.csv", numeric=("max_displacement_mm", "aif_fit_r2_adj"))
+        reference = ss.decision(prereg, "reference_arm", args.mode, used) or args.reference_arm
+        if not reference:
+            raise SystemExit("no reference arm: set reference_arm in the pre-registration or pass --reference-arm")
+    thresholds = {k: ss.decision(prereg, f"exclusions.{k}", args.mode, used)
+                  for k in ("max_displacement_mm", "min_aif_fit_r2_adj", "min_qof_reliable_fraction")}
+    rows, exclusions = ts.apply_exclusions(rows, qc, thresholds)
+    confidence = float(ss.decision(prereg, "confidence", args.mode, used))
+    results = ss.analyse(
+        rows, pairs, reference_arm=reference, confidence=confidence, n_boot=args.n_boot,
+        seed=int(ts._lookup(prereg, "bootstrap.seed") or 0),
+        primary_endpoint={**(ts._lookup(prereg, "primary_endpoint") or {})},
+    )
+    notes = [f"mode: {args.mode}; reference arm: {reference}; {len(pairs)} pairs offered",
+             f"ROCKETSHIP {version.build_identity().get('git_revision')}"]
+    notes += [f"placeholder (undecided in the pre-registration): {u}" for u in used]
+    path = ss.write_report(args.out, results, mode=args.mode, exclusions=exclusions, notes=notes)
+    print(f"report: {path}")
+    return 0
+
+
+def cmd_selfcheck(args: argparse.Namespace) -> int:
+    """Generated pairs with known noise per arm: the ordering must come out right."""
+    sessions = []
+    for i in range(240):
+        protocol = "P1" if i % 2 else "P2"
+        sessions += [
+            {"subject": f"sub-{i:03d}", "session": "ses-01", "days": 0, "site": "S", "protocol": protocol, "age": 60 + i % 30, "relaxivity": 3.4},
+            {"subject": f"sub-{i:03d}", "session": "ses-02", "days": 380, "site": "S", "protocol": protocol, "age": 61 + i % 30, "relaxivity": 3.4},
+        ]
+    pairs, _ = ss.build_pairs(sessions, min_years=0.25, max_years=3.0, allow_relaxivity_change=False)
+    ss.assign_split(pairs, 0.5, 1)
+    rows = ss.synthetic_rows(pairs, {"reference": 0.6, "better": 0.3, "worse": 0.9}, seed=2)
+    results = ss.analyse(rows, pairs, reference_arm="reference", confidence=0.95, n_boot=500)
+    by_arm = {c["arm"]: c for c in results["contrasts"]}
+    failures = []
+    if not by_arm["better"]["wSD2_diff_ci_high"] < 0:
+        failures.append("better arm not detected as better")
+    if not by_arm["worse"]["wSD2_diff_ci_low"] > 0:
+        failures.append("worse arm not detected as worse")
+    expected = 0.3**2 - 0.6**2
+    if not by_arm["better"]["wSD2_diff_ci_low"] <= expected <= by_arm["better"]["wSD2_diff_ci_high"]:
+        failures.append(f"better arm interval misses the true wSD^2 difference {expected:.3f}")
+    print(json.dumps({a: {k: round(c[k], 4) for k in ("wSD2_diff", "wSD2_diff_ci_low", "wSD2_diff_ci_high")}
+                      for a, c in by_arm.items()}, indent=1))
+    print("selfcheck: " + ("FAILED: " + "; ".join(failures) if failures else "ok"))
+    return 1 if failures else 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("pairs", help="Pair sessions and assign the development / held-out split.")
+    p.add_argument("--sessions-table", type=Path, required=True)
+    p.add_argument("--prereg", type=Path, default=DEFAULT_PREREG)
+    p.add_argument("--eligible", help="Only these sessions: file.txt or case_lists.json:<list>.")
+    p.add_argument("--out", type=Path, required=True)
+    p.set_defaults(func=cmd_pairs)
+
+    c = sub.add_parser("collect", help="ROI medians of every arm into one table.")
+    c.add_argument("--arm", action="append", required=True, help="name=<fits root>=<arm inputs root>; repeatable.")
+    c.add_argument("--out", type=Path, required=True)
+    c.set_defaults(func=cmd_collect)
+
+    a = sub.add_parser("analyse", help="Repeatability per arm and contrasts with the reference arm.")
+    a.add_argument("--mode", choices=ss.MODES, required=True)
+    a.add_argument("--tables", type=Path, help="Folder written by collect (not needed for synthetic).")
+    a.add_argument("--pairs", type=Path, required=True)
+    a.add_argument("--prereg", type=Path, default=DEFAULT_PREREG)
+    a.add_argument("--reference-arm", help="Used only while the pre-registration leaves it undecided.")
+    a.add_argument("--n-boot", type=int, default=2000)
+    a.add_argument("--out", type=Path, required=True)
+    a.set_defaults(func=cmd_analyse)
+
+    s = sub.add_parser("selfcheck", help="End-to-end check on generated data with known answers.")
+    s.set_defaults(func=cmd_selfcheck)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

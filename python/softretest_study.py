@@ -1,0 +1,420 @@
+"""Soft (longitudinal) test-retest: repeatability from routine repeat scans months apart.
+
+The same-day test-retest study (testretest_study.py) has two scans minutes apart, so their
+difference is measurement error. Routine repeat scans (USC-PPG: about a year apart, sometimes
+at another site) also differ by real change. This module is the study around that:
+
+- a session table (one row per session: subject, session, days since the subject's first
+  session, site, protocol, covariates such as age) and pre-registered pairing rules that turn
+  it into one pair per subject and pair class (same protocol; different site)
+- the ROI medians of every arm (a pipeline or AIF variant fitted to the same scans), collected
+  with testretest_study.collect_arm
+- per arm: wSD, centred wSD (mean change removed), mean change per year, ICC(2,1) and the
+  first session's correlation with age, with subject-bootstrap intervals
+- per arm against the reference arm: wSD^2 difference (the shared real change cancels),
+  centred wSD ratio, ICC difference, and the change in the age correlation
+- a development / held-out split of subjects: arms are tuned on development; held_out is
+  refused until the pre-registration is complete and signed off
+
+Statistics: repeatability.py. Plan: project-management/projects/soft-test-retest/.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import math
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+
+import repeatability as rp
+import testretest_study as ts
+
+SESSION_COLUMNS = ("subject", "session", "days", "site", "protocol", "age", "relaxivity")
+PAIR_COLUMNS = (
+    "subject", "pair_class", "session_a", "session_b", "years", "site_a", "site_b",
+    "protocol_a", "protocol_b", "relaxivity_a", "relaxivity_b", "age_a", "split",
+)
+GROUP_KEYS = ("pair_class", "arm", "model", "region", "parameter")
+MODES = ("synthetic", "development", "held_out")
+PAIR_CLASSES = ("same_protocol", "cross_site")
+REQUIRED_DECISIONS = (
+    "reference_arm", "primary_endpoint.model", "primary_endpoint.region",
+    "primary_endpoint.parameter", "primary_endpoint.pair_class",
+    "pairing.min_years", "pairing.max_years", "pairing.allow_relaxivity_change",
+    "exclusions.max_displacement_mm", "exclusions.min_aif_fit_r2_adj",
+    "exclusions.min_qof_reliable_fraction", "split.development_fraction", "split.seed",
+    "confidence", "signed_off.by", "signed_off.date",
+)
+PLACEHOLDERS = {
+    "pairing.min_years": 0.25, "pairing.max_years": 3.0, "pairing.allow_relaxivity_change": False,
+    "confidence": 0.95, "split.development_fraction": 0.5, "split.seed": 20261130,
+}
+
+
+# --------------------------------------------------------------------------- session lists
+
+
+def read_session_list(spec: str) -> List[Tuple[str, str]]:
+    """Sessions from ``file.txt`` (lines ``sub-X/ses-Y``, ``#`` comments) or ``file.json:list``.
+
+    The JSON form reads ``lists.<list>.cases`` from a case-list file such as AutoAIF's
+    ``case_lists.json``. Returns (subject, session) tuples in file order.
+    """
+    path_text, _, name = spec.partition(".json:")
+    if name:
+        data = json.loads(Path(path_text + ".json").read_text(encoding="utf-8"))
+        items = data["lists"][name]["cases"]
+    else:
+        items = [
+            line.split("#", 1)[0].strip()
+            for line in Path(spec).read_text(encoding="utf-8").splitlines()
+        ]
+    out: List[Tuple[str, str]] = []
+    for item in items:
+        if not item:
+            continue
+        subject, _, session = item.strip("/").partition("/")
+        if not (subject.startswith("sub-") and session.startswith("ses-")):
+            raise ValueError(f"not a sub-*/ses-* entry: {item!r}")
+        out.append((subject, session))
+    return out
+
+
+# --------------------------------------------------------------------------- pre-registration
+
+
+def missing_decisions(prereg: Mapping[str, Any]) -> List[str]:
+    return [key for key in REQUIRED_DECISIONS if ts._lookup(prereg, key) is None]
+
+
+def decision(prereg: Mapping[str, Any], key: str, mode: str, used: List[str]) -> Any:
+    """A pre-registered value; in development/synthetic mode a named placeholder if undecided."""
+    value = ts._lookup(prereg, key)
+    if value is not None:
+        return value
+    if mode == "held_out":
+        raise ts.BlindingError(f"pre-registration entry {key} is undecided")
+    if key in PLACEHOLDERS:
+        used.append(f"{key} = {PLACEHOLDERS[key]}")
+        return PLACEHOLDERS[key]
+    return None
+
+
+def require_held_out(prereg: Mapping[str, Any]) -> None:
+    missing = missing_decisions(prereg)
+    if missing:
+        raise ts.BlindingError(
+            "The held-out subjects stay unread until the pre-registration is complete and "
+            "signed off. Still undecided: " + ", ".join(missing)
+        )
+
+
+# --------------------------------------------------------------------------- pairing
+
+
+def _num(value: Any) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float("nan")
+
+
+def build_pairs(
+    sessions: Sequence[Mapping[str, Any]],
+    *,
+    min_years: float,
+    max_years: float,
+    allow_relaxivity_change: bool,
+    eligible: Optional[Iterable[Tuple[str, str]]] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """One pair per subject and pair class, from consecutive sessions. Returns (pairs, log).
+
+    Sessions are ordered by ``days``. Consecutive sessions whose interval lies in
+    [min_years, max_years] are candidates; with ``allow_relaxivity_change`` false a
+    candidate whose two sessions used different relaxivities (a contrast-agent change) is
+    rejected. Of the candidates:
+
+    - same_protocol: the earliest whose two sessions share site and protocol
+    - cross_site:    the earliest whose sites differ
+
+    The rule looks only at acquisition metadata, never at an outcome. ``log`` lists every
+    subject with two or more eligible sessions that got no pair in a class, with the reason.
+    """
+    keep = set(eligible) if eligible is not None else None
+    by_subject: Dict[str, List[Mapping[str, Any]]] = {}
+    for row in sessions:
+        key = (str(row["subject"]), str(row["session"]))
+        if keep is not None and key not in keep:
+            continue
+        if not math.isfinite(_num(row.get("days"))):
+            continue
+        by_subject.setdefault(key[0], []).append(row)
+
+    pairs: List[Dict[str, Any]] = []
+    log: List[Dict[str, Any]] = []
+    for subject, rows in sorted(by_subject.items()):
+        rows = sorted(rows, key=lambda r: _num(r["days"]))
+        if len(rows) < 2:
+            continue
+        found: Dict[str, Dict[str, Any]] = {}
+        reasons: Dict[str, List[str]] = {c: [] for c in PAIR_CLASSES}
+        for first, second in zip(rows, rows[1:]):
+            years = (_num(second["days"]) - _num(first["days"])) / 365.25
+            same = first["site"] == second["site"] and first["protocol"] == second["protocol"]
+            pair_class = "same_protocol" if same else ("cross_site" if first["site"] != second["site"] else None)
+            if pair_class is None:
+                reasons["same_protocol"].append(f"{first['session']}-{second['session']}: same site, protocol changed")
+                continue
+            if pair_class in found:
+                continue
+            problem = ""
+            if not min_years <= years <= max_years:
+                problem = f"interval {years:.2f} y outside [{min_years}, {max_years}]"
+            elif not allow_relaxivity_change and str(first.get("relaxivity")) != str(second.get("relaxivity")):
+                problem = "relaxivity changed (contrast agent)"
+            if problem:
+                reasons[pair_class].append(f"{first['session']}-{second['session']}: {problem}")
+                continue
+            found[pair_class] = {
+                "subject": subject, "pair_class": pair_class,
+                "session_a": first["session"], "session_b": second["session"], "years": round(years, 4),
+                "site_a": first["site"], "site_b": second["site"],
+                "protocol_a": first["protocol"], "protocol_b": second["protocol"],
+                "relaxivity_a": first.get("relaxivity", ""), "relaxivity_b": second.get("relaxivity", ""),
+                "age_a": first.get("age", ""),
+            }
+        pairs.extend(found[c] for c in PAIR_CLASSES if c in found)
+        for pair_class in PAIR_CLASSES:
+            if pair_class not in found and reasons[pair_class]:
+                log.append({"subject": subject, "pair_class": pair_class, "reason": "; ".join(reasons[pair_class])})
+    return pairs, log
+
+
+def assign_split(pairs: List[Dict[str, Any]], development_fraction: float, seed: int) -> None:
+    """Set each pair's 'split' by subject, stratified by the first session's protocol."""
+    stratum_of: Dict[str, str] = {}
+    for pair in sorted(pairs, key=lambda p: (p["subject"], p["pair_class"] != "same_protocol")):
+        stratum_of.setdefault(str(pair["subject"]), str(pair["protocol_a"]))
+    by_stratum: Dict[str, List[str]] = {}
+    for subject, stratum in stratum_of.items():
+        by_stratum.setdefault(stratum, []).append(subject)
+    assignment = rp.stratified_split(by_stratum, development_fraction, seed)
+    for pair in pairs:
+        pair["split"] = assignment[str(pair["subject"])]
+
+
+# --------------------------------------------------------------------------- analysis
+
+
+def _values_by_session(rows: Sequence[Mapping[str, Any]]) -> Dict[Tuple[str, ...], Dict[Tuple[str, str], float]]:
+    out: Dict[Tuple[str, ...], Dict[Tuple[str, str], float]] = {}
+    for row in rows:
+        group = (str(row["pipeline"]), str(row["model"]), str(row["region"]), str(row["parameter"]))
+        key = (str(row["subject"]), str(row["session"]))
+        target = out.setdefault(group, {})
+        if key in target:
+            raise ValueError(f"duplicate row for {key} in {group}")
+        target[key] = float(row["value"])
+    return out
+
+
+def _ci(statistic: Callable[..., float], arrays: Sequence[np.ndarray], strata: Sequence[str], confidence: float, n_boot: int, seed: int):
+    return rp.bootstrap_ci(statistic, *arrays, n_boot=n_boot, confidence=confidence, seed=seed, strata=strata)
+
+
+def analyse(
+    roi_rows: Sequence[Mapping[str, Any]],
+    pairs: Sequence[Mapping[str, Any]],
+    *,
+    reference_arm: str,
+    confidence: float,
+    n_boot: int = 2000,
+    seed: int = 0,
+    primary_endpoint: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Metrics per (pair_class, arm, model, region, parameter) and contrasts with the reference arm.
+
+    ``roi_rows`` use testretest_study's table, with the arm in the 'pipeline' column. Only
+    pairs present in ``pairs`` are used, so the caller decides the split. Contrasts are made
+    on the subjects every compared arm has, so arms are always compared on the same scans.
+    """
+    values = _values_by_session(roi_rows)
+    by_class: Dict[str, List[Mapping[str, Any]]] = {}
+    for pair in pairs:
+        by_class.setdefault(str(pair["pair_class"]), []).append(pair)
+
+    metrics: List[Dict[str, Any]] = []
+    contrasts: List[Dict[str, Any]] = []
+    pair_rows: List[Dict[str, Any]] = []
+    dropped: List[Dict[str, Any]] = []
+    primary = {k: (primary_endpoint or {}).get(k) for k in ("model", "region", "parameter", "pair_class")}
+
+    def arrays_for(group: Tuple[str, ...], members: Sequence[Mapping[str, Any]]):
+        table = values.get(group, {})
+        kept = [p for p in members
+                if math.isfinite(table.get((p["subject"], p["session_a"]), math.nan))
+                and math.isfinite(table.get((p["subject"], p["session_b"]), math.nan))]
+        a = np.array([table[(p["subject"], p["session_a"])] for p in kept])
+        b = np.array([table[(p["subject"], p["session_b"])] for p in kept])
+        return kept, a, b
+
+    for pair_class, members in sorted(by_class.items()):
+        for group in sorted(values):
+            arm, model, region, parameter = group
+            labels = {"pair_class": pair_class, "arm": arm, "model": model, "region": region, "parameter": parameter}
+            kept, a, b = arrays_for(group, members)
+            dropped += [{**labels, "subject": p["subject"], "reason": "value missing or not finite"}
+                        for p in members if p not in kept]
+            if len(kept) < 3:
+                dropped.append({**labels, "subject": "*", "reason": f"only {len(kept)} complete pair(s)"})
+                continue
+            years = np.array([float(p["years"]) for p in kept])
+            ages = np.array([_num(p.get("age_a")) for p in kept])
+            strata = [str(p["protocol_a"]) for p in kept]
+            row: Dict[str, Any] = {**labels, **rp.paired_metrics(a, b)}
+            row["wSD_centered"] = rp.within_subject_sd_centered(a, b)
+            row["mean_change_per_year"] = rp.mean_change(a, b, years)
+            row["median_years"] = float(np.median(years))
+            row["rho_age"] = rp.spearman_rho(a, ages) if np.isfinite(ages).all() else float("nan")
+            for name, statistic in (("wSD_centered", rp.within_subject_sd_centered), ("ICC_2_1", rp.icc_2_1)):
+                low, high = _ci(statistic, (a, b), strata, confidence, n_boot, seed)
+                row[f"{name}_ci_low"], row[f"{name}_ci_high"] = low, high
+            metrics.append(row)
+            pair_rows += [{**labels, "subject": p["subject"], "years": p["years"], "first": x, "second": y}
+                          for p, x, y in zip(kept, a, b)]
+
+        arms = sorted({g[0] for g in values})
+        if reference_arm not in arms:
+            continue
+        for group in sorted(values):
+            arm, model, region, parameter = group
+            if arm == reference_arm:
+                continue
+            ref_group = (reference_arm, model, region, parameter)
+            if ref_group not in values:
+                continue
+            kept_new, _, _ = arrays_for(group, members)
+            kept_ref, _, _ = arrays_for(ref_group, members)
+            common = [p for p in kept_new if p in kept_ref]
+            if len(common) < 4:
+                continue
+            new_a = np.array([values[group][(p["subject"], p["session_a"])] for p in common])
+            new_b = np.array([values[group][(p["subject"], p["session_b"])] for p in common])
+            ref_a = np.array([values[ref_group][(p["subject"], p["session_a"])] for p in common])
+            ref_b = np.array([values[ref_group][(p["subject"], p["session_b"])] for p in common])
+            strata = [str(p["protocol_a"]) for p in common]
+            arrays = (new_a, new_b, ref_a, ref_b)
+            labels = {"pair_class": pair_class, "arm": arm, "reference_arm": reference_arm,
+                      "model": model, "region": region, "parameter": parameter}
+            out: Dict[str, Any] = {**labels, "n": len(common), "confidence": confidence}
+            for name, statistic in (
+                ("wSD2_diff", rp.wsd_squared_difference),
+                ("wSD_ratio_centered", rp.wsd_ratio_centered),
+                ("ICC_diff", rp.icc_difference),
+            ):
+                out[name] = statistic(*arrays)
+                out[f"{name}_ci_low"], out[f"{name}_ci_high"] = _ci(statistic, arrays, strata, confidence, n_boot, seed)
+            ages = np.array([_num(p.get("age_a")) for p in common])
+            if np.isfinite(ages).all():
+                # first-session value against age; ages are resampled with the same subjects
+                def rho_diff(na, nb, ra, rb, ag):  # noqa: ARG001 - second sessions unused
+                    return rp.spearman_rho(na, ag) - rp.spearman_rho(ra, ag)
+                out["rho_age_diff"] = rho_diff(*arrays, ages)
+                out["rho_age_diff_ci_low"], out["rho_age_diff_ci_high"] = _ci(
+                    rho_diff, (*arrays, ages), strata, confidence, n_boot, seed)
+            out["primary"] = bool(primary) and all(
+                v is not None and labels.get(k) == v for k, v in primary.items())
+            contrasts.append(out)
+    return {"metrics": metrics, "contrasts": contrasts, "pairs": pair_rows, "dropped": dropped}
+
+
+def synthetic_rows(
+    pairs: Sequence[Mapping[str, Any]], noise_by_arm: Mapping[str, float], *,
+    change_sd: float = 0.5, change_per_year: float = 0.2, between_sd: float = 2.0, seed: int = 0,
+) -> List[Dict[str, Any]]:
+    """ROI medians with known measurement noise per arm and real change shared by every arm."""
+    rng = np.random.default_rng(seed)
+    rows: List[Dict[str, Any]] = []
+    for pair in pairs:
+        truth = 10.0 + between_sd * rng.standard_normal()
+        change = change_per_year * float(pair["years"]) + change_sd * rng.standard_normal()
+        for arm, noise in noise_by_arm.items():
+            for session, level in ((pair["session_a"], truth), (pair["session_b"], truth + change)):
+                rows.append({
+                    "subject": pair["subject"], "session": session, "cohort": "synthetic", "pipeline": arm,
+                    "rater": "auto", "model": "patlak", "region": "WM", "parameter": "Ktrans",
+                    "value": level + noise * rng.standard_normal(), "n_voxels": 1000, "n_finite": 1000,
+                    "qof_reliable_fraction": 1.0,
+                })
+    return rows
+
+
+# --------------------------------------------------------------------------- report
+
+METRIC_COLUMNS = (
+    *GROUP_KEYS, "n", "median_years", "mean", "wSD", "wSD_centered", "wSD_centered_ci_low",
+    "wSD_centered_ci_high", "mean_change_per_year", "wCV_log", "ICC_2_1", "ICC_2_1_ci_low",
+    "ICC_2_1_ci_high", "rho_age", "BA_bias", "BA_loa_low", "BA_loa_high", "BA_spread_vs_mean_p",
+)
+CONTRAST_COLUMNS = (
+    "pair_class", "arm", "reference_arm", "model", "region", "parameter", "n",
+    "wSD2_diff", "wSD2_diff_ci_low", "wSD2_diff_ci_high",
+    "wSD_ratio_centered", "wSD_ratio_centered_ci_low", "wSD_ratio_centered_ci_high",
+    "ICC_diff", "ICC_diff_ci_low", "ICC_diff_ci_high",
+    "rho_age_diff", "rho_age_diff_ci_low", "rho_age_diff_ci_high", "confidence", "primary",
+)
+BANNERS = {
+    "synthetic": "SYNTHETIC DATA -- generated values with known noise per arm, not measurements.",
+    "development": "DEVELOPMENT SUBJECTS ONLY -- for choosing and tuning arms. Not the reported result.",
+    "held_out": "HELD-OUT SUBJECTS -- pre-registration complete and signed off.",
+}
+
+
+def write_report(
+    out_dir: Path, results: Mapping[str, List[Dict[str, Any]]], *, mode: str,
+    exclusions: Sequence[Mapping[str, Any]] = (), notes: Sequence[str] = (),
+) -> Path:
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {MODES}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ts.write_table(out_dir / "metrics.csv", results["metrics"], METRIC_COLUMNS)
+    ts.write_table(out_dir / "contrasts.csv", results["contrasts"], CONTRAST_COLUMNS)
+    ts.write_table(out_dir / "pairs.csv", results["pairs"], (*GROUP_KEYS, "subject", "years", "first", "second"))
+    ts.write_table(out_dir / "dropped.csv", results["dropped"], (*GROUP_KEYS, "subject", "reason"))
+    ts.write_table(out_dir / "exclusions.csv", exclusions, ("subject", "session", "rater", "model", "region", "rule", "detail"))
+    short_metrics = (*GROUP_KEYS, "n", "median_years", "wSD_centered", "wSD_centered_ci_low",
+                     "wSD_centered_ci_high", "mean_change_per_year", "ICC_2_1", "rho_age")
+    short_contrasts = ("pair_class", "arm", "model", "region", "parameter", "n", "wSD2_diff",
+                       "wSD2_diff_ci_low", "wSD2_diff_ci_high", "wSD_ratio_centered", "ICC_diff",
+                       "ICC_diff_ci_low", "ICC_diff_ci_high", "rho_age_diff", "primary")
+    text = [
+        "# Soft test-retest report", "", f"**{BANNERS[mode]}**", "",
+        *[f"- {note}" for note in notes], "",
+        "## Arms against the reference", "",
+        "wSD2_diff < 0: the arm adds less measurement variance than the reference (real change cancels).",
+        "ICC_diff < 0 or rho_age_diff toward 0: the arm may be flattening real differences.", "",
+        ts._markdown_table(results["contrasts"], short_contrasts),
+        "## Repeatability by arm", "", ts._markdown_table(results["metrics"], short_metrics),
+        f"## Exclusions ({len(exclusions)})", "",
+        ts._markdown_table(exclusions, ("subject", "session", "rule", "detail")),
+        f"Pairs left out: {len(results['dropped'])} (dropped.csv). Full tables: metrics.csv, contrasts.csv.", "",
+    ]
+    path = out_dir / "report.md"
+    path.write_text("\n".join(text), encoding="utf-8")
+    return path
+
+
+def read_tsv(path: Path) -> List[Dict[str, Any]]:
+    with open(path, newline="", encoding="utf-8") as handle:
+        return list(csv.DictReader((line for line in handle if not line.startswith("#")), delimiter="\t"))
+
+
+def write_tsv(path: Path, rows: Iterable[Mapping[str, Any]], columns: Sequence[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, columns, delimiter="\t", extrasaction="ignore", restval="")
+        writer.writeheader()
+        writer.writerows(rows)

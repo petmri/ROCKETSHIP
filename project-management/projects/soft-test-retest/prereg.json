@@ -1,0 +1,28 @@
+{
+  "_doc": [
+    "Pre-registration for the soft (longitudinal) test-retest on routine repeat scans.",
+    "run_softretest.py reads it. Every null is a decision not yet made. 'development' mode",
+    "runs with named placeholders and reads development subjects only; 'held_out' is refused",
+    "until nothing is null and signed_off names who fixed the rules and when. Decide here,",
+    "commit, then run held_out: the commit is the record that the rules came before the results.",
+    "",
+    "reference_arm: the arm every other arm is contrasted with (e.g. autoaif-top20).",
+    "primary_endpoint.pair_class: 'same_protocol' or 'cross_site'.",
+    "pairing: consecutive sessions min_years..max_years apart; allow_relaxivity_change false",
+    "drops pairs whose contrast agent changed. split: fraction of subjects, per first-session",
+    "protocol, in 'development'. exclusions: session QC thresholds (see testretest_study.apply_exclusions);",
+    "'not_applied' switches a rule off on purpose."
+  ],
+  "signed_off": {"by": null, "date": null},
+  "reference_arm": null,
+  "primary_endpoint": {"model": null, "region": null, "parameter": null, "pair_class": null},
+  "pairing": {"min_years": null, "max_years": null, "allow_relaxivity_change": null},
+  "exclusions": {
+    "max_displacement_mm": null,
+    "min_aif_fit_r2_adj": null,
+    "min_qof_reliable_fraction": null
+  },
+  "split": {"development_fraction": null, "seed": null},
+  "confidence": null,
+  "bootstrap": {"n_boot": 2000, "seed": 20261130}
+}

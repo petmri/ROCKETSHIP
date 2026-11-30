@@ -240,3 +240,65 @@ def test_pair_sessions_pairs_in_session_order_and_logs_drops():
     }
     with pytest.raises(ValueError, match="duplicate"):
         rp.pair_sessions(rows + [rows[0]], group_keys=("pipeline",))
+
+
+# --------------------------------------------------------------------------- longitudinal
+
+
+def simulate_longitudinal(n, between_sd, change_mean, change_sd, noise_by_pipeline, seed):
+    """Two sessions per subject with real change; every pipeline sees the same change."""
+    rng = np.random.default_rng(seed)
+    truth = 10.0 + between_sd * rng.standard_normal(n)
+    change = change_mean + change_sd * rng.standard_normal(n)
+    out = {}
+    for name, noise in noise_by_pipeline.items():
+        a = truth + noise * rng.standard_normal(n)
+        b = truth + change + noise * rng.standard_normal(n)
+        out[name] = (a, b)
+    return out
+
+
+def test_centered_wsd_removes_the_mean_change():
+    d = np.array([2.0, -2.0, 0.0, 4.0])
+    a = np.zeros(4)
+    assert rp.within_subject_sd_centered(a, d) == pytest.approx(math.sqrt(np.var(d, ddof=1) / 2))
+    a, b = simulate_pairs(20000, between_sd=3.0, within_sd=0.5, seed=4, session_bias=2.0)
+    assert rp.within_subject_sd(a, b) > 1.0  # the shift inflates plain wSD
+    assert rp.within_subject_sd_centered(a, b) == pytest.approx(0.5, rel=0.03)
+
+
+def test_mean_change_per_year():
+    a = np.array([1.0, 2.0, 3.0])
+    b = np.array([2.0, 4.0, 3.0])
+    assert rp.mean_change(a, b) == pytest.approx(1.0)
+    assert rp.mean_change(a, b, years=[0.5, 2.0, 1.0]) == pytest.approx((2.0 + 1.0 + 0.0) / 3)
+    with pytest.raises(ValueError):
+        rp.mean_change(a, b, years=[1.0, 0.0, 1.0])
+
+
+def test_wsd_squared_difference_cancels_shared_real_change():
+    # real change SD 0.8 is shared; pipelines add noise SD 0.3 and 0.5
+    sim = simulate_longitudinal(40000, 3.0, 0.4, 0.8, {"new": 0.3, "ref": 0.5}, seed=7)
+    diff = rp.wsd_squared_difference(*sim["new"], *sim["ref"])
+    assert diff == pytest.approx(0.3**2 - 0.5**2, abs=0.02)
+    # the ratio is pulled towards 1 by the shared change
+    ratio = rp.wsd_ratio_centered(*sim["new"], *sim["ref"])
+    assert 0.3 / 0.5 < ratio < 1.0
+
+
+def test_icc_difference_penalises_compressed_values():
+    a, b = simulate_pairs(5000, between_sd=2.0, within_sd=0.5, seed=8)
+    flat_a, flat_b = 0.1 * a + 9.0, 0.1 * b + 9.0  # same ICC: scaling keeps it
+    assert rp.icc_difference(flat_a, flat_b, a, b) == pytest.approx(0.0, abs=1e-9)
+    mean = (a + b) / 2
+    squashed_a = mean.mean() + 0.2 * (a - mean.mean())  # less spread, same noise floor added
+    rng = np.random.default_rng(9)
+    squashed_a = squashed_a + 0.4 * rng.standard_normal(a.size)
+    squashed_b = mean.mean() + 0.2 * (b - mean.mean()) + 0.4 * rng.standard_normal(a.size)
+    assert rp.icc_difference(squashed_a, squashed_b, a, b) < -0.3
+
+
+def test_spearman_rho_handles_degenerate_input():
+    assert rp.spearman_rho([1, 2, 3, 4], [2, 4, 6, 9]) == pytest.approx(1.0)
+    assert math.isnan(rp.spearman_rho([1, 1, 1], [1, 2, 3]))
+    assert math.isnan(rp.spearman_rho([1, 2], [1, 2]))

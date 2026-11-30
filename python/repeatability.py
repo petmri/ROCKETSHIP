@@ -315,6 +315,84 @@ def variance_budget(
     return sorted(rows, key=lambda row: -float(row["sd_ratio"]))
 
 
+# --------------------------------------------------------------------------- longitudinal ("soft")
+#
+# Sessions months or years apart: the within-subject difference is measurement error plus
+# real change. Plan: project-management/projects/soft-test-retest/soft_test_retest.md.
+
+
+def within_subject_sd_centered(a: Sequence[float], b: Sequence[float]) -> float:
+    """wSD after removing the mean change: sqrt(var(d, ddof=1) / 2), d = b - a.
+
+    In a longitudinal pair the cohort's mean change (ageing, progression, a protocol shift)
+    is not measurement error. Centring removes it, so this is the spread of the change
+    around the cohort's average change. Report the mean change itself with ``mean_change``.
+    """
+    a, b = _as_pairs(a, b)
+    return float(np.sqrt(np.var(b - a, ddof=1) / 2.0))
+
+
+def mean_change(a: Sequence[float], b: Sequence[float], years: Optional[Sequence[float]] = None) -> float:
+    """Mean of d = b - a, or of d / years (change per year) when ``years`` is given."""
+    a, b = _as_pairs(a, b)
+    d = b - a
+    if years is None:
+        return float(d.mean())
+    t = np.asarray(years, dtype=float)
+    if t.shape != d.shape or not (np.isfinite(t).all() and (t > 0).all()):
+        raise ValueError("years must be positive and finite, one per subject")
+    return float(np.mean(d / t))
+
+
+def wsd_squared_difference(
+    new_a: Sequence[float], new_b: Sequence[float], ref_a: Sequence[float], ref_b: Sequence[float],
+    centered: bool = True,
+) -> float:
+    """wSD(new)^2 - wSD(ref)^2 on the same subjects and scans.
+
+    Two pipelines fitted to the same scans share the real change between the sessions, so
+    its variance cancels in this difference (it does not cancel in the ratio, which it pulls
+    towards 1). Negative means the new pipeline adds less measurement variance. With
+    ``centered`` (default) each pipeline's mean change is removed first.
+    """
+    stat = within_subject_sd_centered if centered else within_subject_sd
+    new_a, new_b = _as_pairs(new_a, new_b)
+    ref_a, ref_b = _as_pairs(ref_a, ref_b)
+    if new_a.size != ref_a.size:
+        raise ValueError("both pipelines must cover the same subjects")
+    return stat(new_a, new_b) ** 2 - stat(ref_a, ref_b) ** 2
+
+
+def wsd_ratio_centered(
+    new_a: Sequence[float], new_b: Sequence[float], ref_a: Sequence[float], ref_b: Sequence[float]
+) -> float:
+    """Centred wSD(new) / centred wSD(ref) on the same subjects."""
+    reference = within_subject_sd_centered(ref_a, ref_b)
+    if reference == 0:
+        raise ZeroDivisionError("reference wSD is zero")
+    return within_subject_sd_centered(new_a, new_b) / reference
+
+
+def icc_difference(
+    new_a: Sequence[float], new_b: Sequence[float], ref_a: Sequence[float], ref_b: Sequence[float]
+) -> float:
+    """ICC(2,1)(new) - ICC(2,1)(ref) on the same subjects.
+
+    The guard against a pipeline that lowers wSD by making every subject look alike: that
+    shrinks the between-subject spread too, and the ICC falls.
+    """
+    return icc_2_1(new_a, new_b) - icc_2_1(ref_a, ref_b)
+
+
+def spearman_rho(x: Sequence[float], y: Sequence[float]) -> float:
+    """Spearman correlation, NaN when undefined. For signal checks such as Ktrans vs age."""
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    if x.shape != y.shape or x.size < 3 or np.ptp(x) == 0 or np.ptp(y) == 0:
+        return float("nan")
+    return float(stats.spearmanr(x, y)[0])
+
+
 def stratified_split(
     subjects_by_stratum: Mapping[str, Iterable[str]], development_fraction: float, seed: int
 ) -> Dict[str, str]:

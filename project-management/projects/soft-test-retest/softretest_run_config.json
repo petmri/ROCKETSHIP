@@ -1,0 +1,36 @@
+{
+  "_doc": [
+    "Run config for soft test-retest arms (run_testretest_fits.py --config this file).",
+    "File lists are globs relative to one session of an arm folder written by",
+    "run_softretest_derive_arm.py, which links the base DCEPrep run's files and adds the arm's",
+    "AIF. The dynamic series is desc-hmc_DCE (motion corrected, not masked, not z-normalized),",
+    "so an AIF anywhere in the field of view has signal.",
+    "",
+    "Settings follow the USC-PPG production run (dceprep-multihance_fix, ROCKETSHIP MATLAB,",
+    "June 2026) where the Python pipeline has the same knob: fitted AIF, Patlak, first frame",
+    "dropped (start_t 2), AIF SNR filter 1, hematocrit 0.45 (default), AIF T1 from the T1 map",
+    "(no blood_t1_ms), relaxivity from the raw DCE sidecar. Everything else resolves from",
+    "python/dce_defaults.json. Arms that change one setting use a copy of this file with only",
+    "that setting changed (softretest_run_config_rawaif.json)."
+  ],
+  "backend": "gpufit",
+  "write_xls": false,
+  "aif_mode": "fitted",
+  "dynamic_files": ["dce/*_desc-hmc_DCE.nii.gz"],
+  "aif_files": ["dce/*_label-AIF_T1map.nii*"],
+  "roi_files": ["anat/*_space-DCEref_desc-brain_mask.nii*"],
+  "t1map_files": ["anat/*_space-DCEref_T1map.nii*"],
+  "noise_files": [],
+  "drift_files": [],
+  "model_flags": {
+    "tofts": 0, "ex_tofts": 0, "patlak": 1, "tissue_uptake": 0, "two_cxm": 0,
+    "fxr": 0, "auc": 0, "nested": 0, "FXL_rr": 0
+  },
+  "stage_overrides": {
+    "stage_b_mode": "real",
+    "stage_d_mode": "real",
+    "write_qof_maps": true,
+    "start_t": 2,
+    "snr_filter": 1
+  }
+}

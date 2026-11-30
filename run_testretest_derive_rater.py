@@ -31,7 +31,7 @@ import csv
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -108,8 +108,57 @@ def derive_session(
     mask_path = _one(rater_dir, f"*desc-rater{rater}_label-AIF_mask.nii*")
     if mask_path is None:
         return stop(f"no single rater {rater} AIF mask")
-    dynamic_path = _one(base_session, "dce/*_desc-bfcz_DCE.nii*")
-    t1_path = _one(base_session, "anat/*_space-DCEref_T1map.nii*")
+    sidecar = mask_path.with_name(mask_path.name.split(".nii")[0] + ".json")
+    row = derive_from_mask(
+        mask_path, base_session, out_session, blood_t1_ms=blood_t1_ms,
+        sidecar_path=sidecar if sidecar.exists() else None, baseline_offset=baseline_offset,
+    )
+    if row["status"] != "ok":
+        return row
+    dynamic = nib.load(str(_one(base_session, DYNAMIC_PATTERN)))
+    tumor_voxels, reason = write_tumor(rater, rater_dir, dynamic, out_session, prefix)
+    if reason:
+        row["detail"] = f"tumour mask not written: {reason}"
+    row["tumor_voxels"] = tumor_voxels
+    return row
+
+
+DYNAMIC_PATTERN = "dce/*_desc-bfcz_DCE.nii*"
+T1MAP_PATTERN = "anat/*_space-DCEref_T1map.nii*"
+
+
+def derive_from_mask(
+    mask_path: Path,
+    base_session: Path,
+    out_session: Path,
+    *,
+    blood_t1_ms: Optional[float],
+    sidecar_path: Optional[Path] = None,
+    baseline_offset: int = 0,
+    dynamic_pattern: str = DYNAMIC_PATTERN,
+    t1map_pattern: str = T1MAP_PATTERN,
+    linked: Sequence[str] = LINKED,
+) -> Dict[str, Any]:
+    """Write one session's fit inputs: the base run's files linked, plus the given AIF mask.
+
+    Any AIF source works (a rater's drawing, an AutoAIF output, a re-thresholded mask). The
+    mask is moved onto the base run's grid, every voxel must have signal in the series named
+    by ``dynamic_pattern``, and the AIF T1 map is the base T1 map inside the mask. A sidecar
+    with ``SteadyStateEndTimeIndex`` becomes the baseline end, plus ``baseline_offset``.
+    Returns the manifest row; writes nothing unless its status is 'ok'.
+    """
+    import nibabel as nib
+
+    subject, session = base_session.parent.name, base_session.name
+    prefix = f"{subject}_{session}"
+    row: Dict[str, Any] = {"subject": subject, "session": session, "status": "skipped", "detail": ""}
+
+    def stop(detail: str, status: str = "skipped") -> Dict[str, Any]:
+        row.update(status=status, detail=detail)
+        return row
+
+    dynamic_path = _one(base_session, dynamic_pattern)
+    t1_path = _one(base_session, t1map_pattern)
     if dynamic_path is None or t1_path is None:
         return stop("base run has no preprocessed series or T1 map for this session")
     dynamic = nib.load(str(dynamic_path))
@@ -121,7 +170,7 @@ def derive_session(
     signal = np.asarray(dynamic.dataobj)[mask]
     dark = int((~(np.abs(signal) > 0).any(axis=1)).sum())
     if dark:
-        return stop(f"{dark} of {int(mask.sum())} AIF voxels lie outside the base run's brain-or-AIF mask", "needs_dceprep")
+        return stop(f"{dark} of {int(mask.sum())} AIF voxels lie outside the base run's brain-or-AIF mask (no signal in {dynamic_path.name})", "needs_dceprep")
 
     t1_image = nib.load(str(t1_path))
     t1 = np.asarray(t1_image.get_fdata())
@@ -131,7 +180,7 @@ def derive_session(
     fill = blood_t1_ms if blood_t1_ms else 1.0  # the fit replaces AIF T1 with blood_t1_ms; this only selects
     aif_t1 = np.where(mask, np.where(valid, t1, fill), 0.0).astype(np.float32)
 
-    for pattern in LINKED:
+    for pattern in linked:
         for source in sorted(base_session.glob(pattern)):
             target = out_session / source.relative_to(base_session)
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -144,27 +193,22 @@ def derive_session(
     nib.save(nib.Nifti1Image(mask.astype(np.uint8), dynamic.affine), str(out_session / f"dce/{prefix}_label-AIF_mask.nii.gz"))
     nib.save(nib.Nifti1Image(aif_t1, t1_image.affine, header), str(out_session / f"dce/{prefix}_label-AIF_T1map.nii.gz"))
 
-    baseline_end = ""
-    sidecar = mask_path.with_name(mask_path.name.split(".nii")[0] + ".json")
-    if sidecar.exists():
-        end = json.loads(sidecar.read_text(encoding="utf-8")).get("SteadyStateEndTimeIndex")
+    baseline_end: Any = ""
+    if sidecar_path is not None:
+        end = json.loads(Path(sidecar_path).read_text(encoding="utf-8")).get("SteadyStateEndTimeIndex")
         if end is not None:
             # AIFArtist stores the clicked frame 0-based; ROCKETSHIP reads the index 1-based,
             # so --baseline-offset 1 makes the baseline end on the frame the rater clicked.
             baseline_end = int(end) + baseline_offset
-            record = {"SteadyStateEndTimeIndex": baseline_end, "Source": sidecar.name}
+            record = {"SteadyStateEndTimeIndex": baseline_end, "Source": Path(sidecar_path).name}
             if baseline_offset:
                 record.update(SourceSteadyStateEndTimeIndex=int(end), BaselineOffset=baseline_offset)
             (out_session / f"dce/{prefix}_label-AIF_T1map.json").write_text(
                 json.dumps(record, indent=2) + "\n", encoding="utf-8"
             )
-
-    tumor_voxels, reason = write_tumor(rater, rater_dir, dynamic, out_session, prefix)
-    if reason:
-        row["detail"] = f"tumour mask not written: {reason}"
     row.update(
         status="ok", aif_voxels=int(mask.sum()), aif_voxels_t1_filled=int((mask & ~valid).sum()),
-        baseline_end=baseline_end, tumor_voxels=tumor_voxels,
+        baseline_end=baseline_end,
     )
     return row
 
