@@ -163,8 +163,8 @@ python run_softretest.py analyse --mode development --tables $SOFT/soft/tables \
   detection.
 - 2026-11-30: development run on all 69 development pairs (129 sessions; 42
   `same_protocol`, 27 `cross_site`), the same six arms. AutoAIF inference (387 masks),
-  derivation and fits all succeeded (fits at f9ed4bb; 12 baseline-arm sessions reused from
-  the smoke run at 1a10781). Analysis at c2e2763 (pooled strata):
+  derivation and fits all succeeded (fits at f9ed4bb; each arm's 12 smoke sessions were
+  kept from the smoke run, with no fit-code change since). Analysis at c2e2763 (pooled strata):
   `soft/reports/2026-11-30_development_r2`; the first report, `2026-11-30_development`,
   had falsely narrow cross-site intervals and is superseded. Development only, for choosing
   arms. Results and reading are in eLabFTW (experiment 33). In short:
