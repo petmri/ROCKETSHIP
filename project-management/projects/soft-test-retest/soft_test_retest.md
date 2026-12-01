@@ -167,7 +167,7 @@ python run_softretest.py analyse --mode development --tables $SOFT/soft/tables \
   kept from the smoke run, with no fit-code change since). Analysis at c2e2763 (pooled strata):
   `soft/reports/2026-11-30_development_r2`; the first report, `2026-11-30_development`,
   had falsely narrow cross-site intervals and is superseded. Development only, for choosing
-  arms. Results and reading are in eLabFTW (experiment 33). In short:
+  arms. Results and reading are in eLabFTW (experiment 34). In short:
   no arm changes Ktrans measurement variance measurably. The `steady_state` masks raise GM
   Ktrans ICC, but `square_fitness` adds vp variance. The predicted baseline end equals
   ROCKETSHIP's own `tv` detection in 117 of 129 sessions, so that arm is almost its parent.
