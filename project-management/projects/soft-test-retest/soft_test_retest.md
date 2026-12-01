@@ -49,8 +49,12 @@ treatment) + acquisition change (site, scanner software, protocol, contrast agen
    for choosing arms. `--mode held_out` is refused until `prereg.json` is complete and
    signed off.
 
-Intervals are percentile bootstraps over subjects, stratified by protocol. All contrasts use
-only subjects every compared arm has.
+Intervals are percentile bootstraps over subjects, stratified by first-session protocol;
+strata with fewer than 5 pairs are pooled, because a stratum of one pair is drawn in every
+resample and its variability never enters the interval. Every metric reports
+`max_pair_share`, the largest single pair's share of the squared within-subject
+differences, and the report lists results where one pair holds more than half. All
+contrasts use only subjects every compared arm has.
 
 ## Arms
 An **arm** is one processing variant fitted to the same scans. AIF arms share the base run's
@@ -67,11 +71,11 @@ hematocrit 0.45, AIF T1 from the T1 map, relaxivity from the raw sidecar.
 
 | Arm | AIF mask | Config | Status |
 |---|---|---|---|
-| `autoaif-top20` (reference) | production `desc-AIFtopvoxels_mask` (always top 20; AutoAIF bug, petmri/AutoAIF#12) | fitted AIF | smoke-tested |
-| `autoaif-top20-rawaif` | same | `aif_mode: raw` | smoke-tested |
+| `autoaif-top20` (reference) | production `desc-AIFtopvoxels_mask` (always top 20; AutoAIF bug, petmri/AutoAIF#12) | fitted AIF | development run |
+| `autoaif-top20-rawaif` | same | `aif_mode: raw` | development run |
 | `autoaif-fixed` | production float mask re-selected with the PR #12 rule (top 20 only if all > 0.9, else top 5) | fitted | to build |
-| `ss-top20`, `ss-square`, `ss-square_fitness` | AutoAIF `steady_state` branch (1dc5b0e), SWA weights `AI_training/weights/cosine_swa/model_weight_huber1_swa.weights.h5`, inference on `desc-hmc_DCE`, one arm per `--roi_method` | fitted | smoke-tested |
-| `ss-square_fitness-baseline` | `ss-square_fitness` mask plus AutoAIF's predicted baseline end (`_steady_state.json`, 0-based, `--baseline-offset 1`) | fitted | smoke-tested |
+| `ss-top20`, `ss-square`, `ss-square_fitness` | AutoAIF `steady_state` branch (1dc5b0e), SWA weights `AI_training/weights/cosine_swa/model_weight_huber1_swa.weights.h5`, inference on `desc-hmc_DCE`, one arm per `--roi_method` | fitted | development run |
+| `ss-square_fitness-baseline` | `ss-square_fitness` mask plus AutoAIF's predicted baseline end (`_steady_state.json`, 0-based, `--baseline-offset 1`) | fitted | development run |
 | `manual` | `dceprep-manualAIF*` masks, where they exist | fitted | to build; check the grid |
 
 AutoAIF masks come from `run_autoaif_masks.py` (this folder), which calls AutoAIF's own
@@ -128,8 +132,15 @@ python run_softretest.py analyse --mode development --tables $SOFT/soft/tables \
 `$BIDS/derivatives/rocketship-softretest`. A session fits in about 8 s on the RTX 5090.
 
 ## Decisions for `prereg.json` (before held_out)
-- Reference arm and primary endpoint. Proposal: `autoaif-top20`; Patlak WM Ktrans,
-  `same_protocol`.
+- Reference arm and primary endpoint. Proposal was `autoaif-top20`; Patlak WM Ktrans,
+  `same_protocol`. The development run argues against WM Ktrans: its ROI median sits at
+  or below 1e-6 (the fit's floor) in 43–49 of 129 sessions, depending on the arm, so it is
+  censored and its ICC is near 0.15 in every arm. Alternatives: GM Ktrans (15–21 sessions
+  at the floor), a Ktrans summary that handles the floor, or vp.
+- Cross-site pairs that change protocol. 5 of the 27 development cross-site pairs also
+  change protocol (4 SIE10→SIE16, 1 GE16→SIE16), and the GE16 pair alone holds 57–84% of the
+  WM Ktrans variance. Proposal: limit `cross_site` to same-protocol pairs, or report
+  vendor changes as their own class.
 - Pairing window. Proposal: 0.25–3 years, which keeps 91 same-protocol pairs. Of the 36
   candidate pairs it rejects, 28 are 3–5 years apart and 8 more than 5; none is under
   0.25 years. Widening to 5 years adds at most 28, across both classes.
@@ -150,3 +161,14 @@ python run_softretest.py analyse --mode development --tables $SOFT/soft/tables \
   predicted baseline end (0-based frames 2–4, so 3–5 in ROCKETSHIP), the median AIF-fit
   adjusted R² was 0.90, against 0.97 for the same mask with ROCKETSHIP's own baseline
   detection.
+- 2026-11-30: development run on all 69 development pairs (129 sessions; 42
+  `same_protocol`, 27 `cross_site`), the same six arms. AutoAIF inference (387 masks),
+  derivation and fits all succeeded (fits at f9ed4bb; 12 baseline-arm sessions reused from
+  the smoke run at 1a10781). Analysis at c2e2763 (pooled strata):
+  `soft/reports/2026-11-30_development_r2`; the first report, `2026-11-30_development`,
+  had falsely narrow cross-site intervals and is superseded. Development only, for choosing
+  arms. Results and reading are in eLabFTW (experiment 33). In short:
+  no arm changes Ktrans measurement variance measurably. The `steady_state` masks raise GM
+  Ktrans ICC, but `square_fitness` adds vp variance. The predicted baseline end equals
+  ROCKETSHIP's own `tv` detection in 117 of 129 sessions, so that arm is almost its parent.
+  Cross-site results are driven by one pair.
