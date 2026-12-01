@@ -152,6 +152,24 @@ def test_analyse_compares_arms_only_on_shared_subjects():
     assert any(d["subject"] == missing["subject"] and d["arm"] == "new" for d in results["dropped"])
 
 
+def test_bootstrap_strata_pool_small_protocols():
+    pairs = [{"protocol_a": "A"}] * 6 + [{"protocol_a": "B"}] * 3 + [{"protocol_a": "C"}] * 2
+    assert ss.bootstrap_strata(pairs) == ["A"] * 6 + ["pooled"] * 5
+    # a pool still too small joins the largest stratum, so no pair is drawn every time
+    pairs = [{"protocol_a": "A"}] * 6 + [{"protocol_a": "B"}] * 7 + [{"protocol_a": "C"}]
+    assert ss.bootstrap_strata(pairs) == ["A"] * 6 + ["B"] * 8
+    assert len(set(ss.bootstrap_strata([{"protocol_a": "A"}] * 2))) == 1
+
+
+def test_max_pair_share_flags_one_dominant_pair():
+    a = np.zeros(10)
+    even = np.array([1.0, -1.0] * 5)
+    assert ss.max_pair_share(a, even) == pytest.approx(0.1)
+    spike = np.zeros(10)
+    spike[3] = 10.0
+    assert ss.max_pair_share(a, spike) > 0.8
+
+
 def test_held_out_is_refused_until_the_prereg_is_complete():
     prereg = json.loads((REPO_ROOT / "project-management/projects/soft-test-retest/prereg.json").read_text())
     with pytest.raises(ts.BlindingError):

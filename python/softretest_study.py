@@ -221,6 +221,39 @@ def _values_by_session(rows: Sequence[Mapping[str, Any]]) -> Dict[Tuple[str, ...
     return out
 
 
+MIN_STRATUM_PAIRS = 5
+DOMINANT_PAIR_SHARE = 0.5
+
+
+def bootstrap_strata(pairs: Sequence[Mapping[str, Any]], min_size: int = MIN_STRATUM_PAIRS) -> List[str]:
+    """Bootstrap stratum per pair: the first session's protocol, with small strata pooled.
+
+    A stratum of one pair is drawn in every resample, so whatever that pair does is never
+    resampled and the interval comes out too narrow. Strata with fewer than ``min_size``
+    pairs are pooled into "pooled"; if the pool is still too small it joins the largest
+    stratum.
+    """
+    labels = [str(p["protocol_a"]) for p in pairs]
+    counts: Dict[str, int] = {}
+    for label in labels:
+        counts[label] = counts.get(label, 0) + 1
+    small = {label for label, n in counts.items() if n < min_size}
+    if not small:
+        return labels
+    pooled_size = sum(counts[label] for label in small)
+    large = {label: n for label, n in counts.items() if label not in small}
+    target = "pooled" if pooled_size >= min_size or not large else max(sorted(large), key=large.get)
+    return [target if label in small else label for label in labels]
+
+
+def max_pair_share(a: np.ndarray, b: np.ndarray) -> float:
+    """Largest single pair's share of the summed squared centred differences (1/n is even)."""
+    d = np.asarray(b, float) - np.asarray(a, float)
+    sq = (d - d.mean()) ** 2
+    total = float(sq.sum())
+    return float(sq.max() / total) if total > 0 else float("nan")
+
+
 def _ci(statistic: Callable[..., float], arrays: Sequence[np.ndarray], strata: Sequence[str], confidence: float, n_boot: int, seed: int):
     return rp.bootstrap_ci(statistic, *arrays, n_boot=n_boot, confidence=confidence, seed=seed, strata=strata)
 
@@ -273,9 +306,10 @@ def analyse(
                 continue
             years = np.array([float(p["years"]) for p in kept])
             ages = np.array([_num(p.get("age_a")) for p in kept])
-            strata = [str(p["protocol_a"]) for p in kept]
+            strata = bootstrap_strata(kept)
             row: Dict[str, Any] = {**labels, **rp.paired_metrics(a, b)}
             row["wSD_centered"] = rp.within_subject_sd_centered(a, b)
+            row["max_pair_share"] = max_pair_share(a, b)
             row["mean_change_per_year"] = rp.mean_change(a, b, years)
             row["median_years"] = float(np.median(years))
             row["rho_age"] = rp.spearman_rho(a, ages) if np.isfinite(ages).all() else float("nan")
@@ -305,7 +339,7 @@ def analyse(
             new_b = np.array([values[group][(p["subject"], p["session_b"])] for p in common])
             ref_a = np.array([values[ref_group][(p["subject"], p["session_a"])] for p in common])
             ref_b = np.array([values[ref_group][(p["subject"], p["session_b"])] for p in common])
-            strata = [str(p["protocol_a"]) for p in common]
+            strata = bootstrap_strata(common)
             arrays = (new_a, new_b, ref_a, ref_b)
             labels = {"pair_class": pair_class, "arm": arm, "reference_arm": reference_arm,
                       "model": model, "region": region, "parameter": parameter}
@@ -356,7 +390,7 @@ def synthetic_rows(
 
 METRIC_COLUMNS = (
     *GROUP_KEYS, "n", "median_years", "mean", "wSD", "wSD_centered", "wSD_centered_ci_low",
-    "wSD_centered_ci_high", "mean_change_per_year", "wCV_log", "ICC_2_1", "ICC_2_1_ci_low",
+    "wSD_centered_ci_high", "max_pair_share", "mean_change_per_year", "wCV_log", "ICC_2_1", "ICC_2_1_ci_low",
     "ICC_2_1_ci_high", "rho_age", "BA_bias", "BA_loa_low", "BA_loa_high", "BA_spread_vs_mean_p",
 )
 CONTRAST_COLUMNS = (
@@ -386,13 +420,23 @@ def write_report(
     ts.write_table(out_dir / "dropped.csv", results["dropped"], (*GROUP_KEYS, "subject", "reason"))
     ts.write_table(out_dir / "exclusions.csv", exclusions, ("subject", "session", "rater", "model", "region", "rule", "detail"))
     short_metrics = (*GROUP_KEYS, "n", "median_years", "wSD_centered", "wSD_centered_ci_low",
-                     "wSD_centered_ci_high", "mean_change_per_year", "ICC_2_1", "rho_age")
+                     "wSD_centered_ci_high", "max_pair_share", "mean_change_per_year", "ICC_2_1", "rho_age")
     short_contrasts = ("pair_class", "arm", "model", "region", "parameter", "n", "wSD2_diff",
                        "wSD2_diff_ci_low", "wSD2_diff_ci_high", "wSD_ratio_centered", "ICC_diff",
                        "ICC_diff_ci_low", "ICC_diff_ci_high", "rho_age_diff", "primary")
+    dominated = [m for m in results["metrics"] if m.get("max_pair_share", 0) > DOMINANT_PAIR_SHARE]
+    warnings = [
+        f"{m['pair_class']} {m['arm']} {m['model']} {m['region']} {m['parameter']}: one pair holds "
+        f"{m['max_pair_share']:.0%} of the squared within-subject differences."
+        for m in dominated
+    ]
     text = [
         "# Soft test-retest report", "", f"**{BANNERS[mode]}**", "",
-        *[f"- {note}" for note in notes], "",
+        *[f"- {note}" for note in notes],
+        f"- Bootstrap strata: first-session protocol; strata under {MIN_STRATUM_PAIRS} pairs are pooled.", "",
+        *([f"## Dominated by one pair ({len(warnings)})", "",
+           f"These results depend mostly on one pair (share > {DOMINANT_PAIR_SHARE:.0%}); check it before reading them.", "",
+           *[f"- {w}" for w in warnings], ""] if warnings else []),
         "## Arms against the reference", "",
         "wSD2_diff < 0: the arm adds less measurement variance than the reference (real change cancels).",
         "ICC_diff < 0 or rho_age_diff toward 0: the arm may be flattening real differences.", "",
