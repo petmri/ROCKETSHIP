@@ -70,9 +70,16 @@ hematocrit 0.45, AIF T1 from the T1 map, relaxivity from the raw sidecar.
 | `autoaif-top20` (reference) | production `desc-AIFtopvoxels_mask` (always top 20; AutoAIF bug, petmri/AutoAIF#12) | fitted AIF | smoke-tested |
 | `autoaif-top20-rawaif` | same | `aif_mode: raw` | smoke-tested |
 | `autoaif-fixed` | production float mask re-selected with the PR #12 rule (top 20 only if all > 0.9, else top 5) | fitted | to build |
-| `autoaif-ss-{top20,square,square_fitness}` | AutoAIF `steady_state` branch, weights `AI_training/weights/cosine_swa` (SWA), each `--roi_method` | fitted | to build (needs AutoAIF inference on `desc-hmc_DCE`) |
-| `autoaif-ss-baseline` | best of the above, plus AutoAIF's predicted baseline end (`_steady_state.json`) | fitted | to build |
+| `ss-top20`, `ss-square`, `ss-square_fitness` | AutoAIF `steady_state` branch (1dc5b0e), SWA weights `AI_training/weights/cosine_swa/model_weight_huber1_swa.weights.h5`, inference on `desc-hmc_DCE`, one arm per `--roi_method` | fitted | smoke-tested |
+| `ss-square_fitness-baseline` | `ss-square_fitness` mask plus AutoAIF's predicted baseline end (`_steady_state.json`, 0-based, `--baseline-offset 1`) | fitted | smoke-tested |
 | `manual` | `dceprep-manualAIF*` masks, where they exist | fitted | to build; check the grid |
+
+AutoAIF masks come from `run_autoaif_masks.py` (this folder), which calls AutoAIF's own
+`main_vif.py --mode inference` per session and method into `autoaif/<weights>/<method>/`.
+AutoAIF runs from a separate checkout with its own uv environment
+(`~/Code/AutoAIF-steady_state/.venv`, TensorFlow 2.22). The RTX 5090 (compute 12.0) has no
+prebuilt TensorFlow kernels, so set `CUDA_CACHE_MAXSIZE=4294967296` to keep the JIT-compiled
+ones. About 29 s per session and method, 14 s of it prediction.
 
 Processing arms (preprocessing options, fit settings) use `run_testretest_fits.py` with
 another config, or `run_testretest_processing_variance.py`; preprocessing variants need their
@@ -135,6 +142,11 @@ python run_softretest.py analyse --mode development --tables $SOFT/soft/tables \
   pre-set margins.
 
 ## Status
-- 2026-11-30: code, tests (71 passing) and a smoke run on six development pairs, both
-  smoke arms, from an uncommitted checkout. The smoke checked the plumbing only; six pairs
-  give no result.
+- 2026-11-30: code and tests (71 passing). Smoke run (82a0125, 1a10781) on six development
+  pairs (`soft/lists/smoke_pairs.txt`) with six arms: `autoaif-top20`, `autoaif-top20-rawaif`,
+  `ss-top20`, `ss-square`, `ss-square_fitness`, `ss-square_fitness-baseline`. All 12 sessions
+  derived and fitted in every arm. Report: `soft/reports/2026-11-30_smoke_steady_state`. It
+  checked the plumbing only; six pairs give no result. One thing to watch: with AutoAIF's
+  predicted baseline end (0-based frames 2–4, so 3–5 in ROCKETSHIP), the median AIF-fit
+  adjusted R² was 0.90, against 0.97 for the same mask with ROCKETSHIP's own baseline
+  detection.
