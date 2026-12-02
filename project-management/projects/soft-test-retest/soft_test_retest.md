@@ -67,6 +67,16 @@ resample and its variability never enters the interval. Every metric reports
 differences, and the report lists results where one pair holds more than half. All
 contrasts use only subjects every compared arm has.
 
+**Exploratory pooled mode** (`analyse --mode pooled`, not pre-registered): development and
+held-out pairs together, with the lab's handling set on the command line. `--harmonise
+combat` follows in-house_toolbox's pipeline paper: log(value + 0.1) in display units,
+neuroCombat (parametric empirical Bayes), batch = site, age and sex as covariates
+(`--sessions-table`, `--participants`), one fit per arm and parameter; sites with under 5
+sessions are left out. `--outlier-z 3` is the lab's 3-SD rule, after harmonisation;
+`--outlier-refit` flags outliers on a first ComBat fit and refits without them, needed when
+a failed fit sits far above everything else. `--max-displacement-mm` and `--min-aif-r2`
+override the exclusions. neuroCombat and pandas are imported only for `--harmonise combat`.
+
 ## Arms
 An **arm** is one processing variant fitted to the same scans. AIF arms share the base run's
 preprocessing (`dceprep-multihance_fix`) and differ only in the AIF mask, and optionally the
@@ -207,3 +217,11 @@ With these rules on development pairs (a code check, not a logged result) no arm
   mask); one held-out pair has no age, so rho_age was not computed; in the run script each
   fit step ends in `| tail -1`, so a failed fit does not stop the script (the failure shows in
   the fit counts and in collect_problems.txt).
+- 2026-12-02: experiment 36 marked Done. Too few subjects for a held-out split, and single
+  extreme values dominated it, so the pairs were pooled for an exploratory analysis with the
+  lab's ComBat and 3-SD rule (4135a94, f76bae7; `soft/reports/2026-12-02_pooled/`; eLabFTW
+  experiment 37). Motion > 3 mm removes pairs that change about twice as much; the 2 mm and
+  AIF-fit R² cuts lose data without gain. With ComBat, 3-SD outliers and refit, no arm changes
+  Ktrans variance between visits; GM Ktrans ICC is 0.12 with the production mask and
+  0.20–0.27 with the steady_state masks (differences include 0). square_fitness masks add GM
+  vp variance.
