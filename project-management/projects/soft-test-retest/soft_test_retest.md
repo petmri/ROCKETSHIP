@@ -198,3 +198,12 @@ With these rules on development pairs (a code check, not a logged result) no arm
   the rule. Much of every pooled ICC is the GE10/SIE16 offset; within a protocol, Ktrans ICC
   is about 0–0.13 with the production mask and 0.1–0.36 with the `steady_state` masks.
   `ss-top20` lowers WM vp variance on same-protocol pairs.
+- 2026-12-01: pre-registration signed off (Samuel Barnes; 25735a5) and the held-out run made
+  at that commit: 129 held-out sessions, six arms, `soft/tables_final`,
+  `soft/reports/2026-12-01_held_out`; eLabFTW experiment 36. Primary endpoint (Patlak GM
+  Ktrans, same_protocol, 42 pairs per contrast): no arm is shown better than `autoaif-top20`;
+  every wSD² difference interval includes 0. Within-protocol Ktrans ICC is near 0 in every arm.
+  Run notes: one session fails Stage A in four arms (the SNR filter removes the whole AIF
+  mask); one held-out pair has no age, so rho_age was not computed; in the run script each
+  fit step ends in `| tail -1`, so a failed fit does not stop the script (the failure shows in
+  the fit counts and in collect_problems.txt).
