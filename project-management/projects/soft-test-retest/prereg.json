@@ -24,23 +24,23 @@
     "difference are not below minus these margins."
   ],
   "signed_off": {"by": null, "date": null},
-  "reference_arm": null,
+  "reference_arm": "autoaif-top20",
   "primary_endpoint": {"model": "patlak", "region": "GM", "parameter": "Ktrans", "pair_class": "same_protocol"},
   "regional_value": {"ktrans_floor": 1e-05, "report_kept_fraction_below": 0.2},
   "icc": "protocol_centred",
   "pairing": {
-    "min_years": null,
-    "max_years": null,
-    "allow_relaxivity_change": null,
+    "min_years": 0.25,
+    "max_years": 3.0,
+    "allow_relaxivity_change": false,
     "allow_cross_site_protocol_change": false
   },
   "exclusions": {
-    "max_displacement_mm": null,
-    "min_aif_fit_r2_adj": null,
-    "min_qof_reliable_fraction": null
+    "max_displacement_mm": 3.0,
+    "min_aif_fit_r2_adj": "not_applied",
+    "min_qof_reliable_fraction": "not_applied"
   },
-  "split": {"development_fraction": null, "seed": null},
-  "confidence": null,
-  "better_arm": {"icc_diff_margin": null, "rho_age_diff_margin": null},
+  "split": {"development_fraction": 0.5, "seed": 20261130},
+  "confidence": 0.95,
+  "better_arm": {"icc_diff_margin": 0.1, "rho_age_diff_margin": 0.1},
   "bootstrap": {"n_boot": 2000, "seed": 20261130}
 }

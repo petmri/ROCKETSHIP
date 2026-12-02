@@ -153,19 +153,22 @@ Decided 2026-12-01 (recorded in `prereg.json`; eLabFTW decision entry
   (`pairing.allow_cross_site_protocol_change` false). Applied when the analysis reads the
   pairs, so the subject split is unchanged.
 
-Still open:
-- Reference arm (proposal `autoaif-top20`, the production mask).
-- Pairing window `pairing.min_years`/`max_years`. The development split was made from
-  pairs built with 0.25–3 years; another window changes the pair table.
-- Contrast-agent changes `pairing.allow_relaxivity_change` (proposal: drop, as now).
-- QC exclusions: `max_displacement_mm`, `min_aif_fit_r2_adj`, `min_qof_reliable_fraction`
-  (a number, or `not_applied`).
-- Split `development_fraction` and `seed`. The split already used is 0.5 and 20261130;
-  any other value re-splits subjects and mixes development subjects into held-out.
-- `confidence` (proposal 0.95).
-- `better_arm.icc_diff_margin` and `rho_age_diff_margin`: how much ICC or age correlation
-  a better arm may lose.
-- `signed_off.by` and `date`.
+Proposed 2026-12-01 and filled in `prereg.json`, awaiting review and sign-off (only
+`signed_off.by` and `date` are null, so held_out is still refused):
+- Reference arm `autoaif-top20` (the production mask).
+- Pairing window 0.25–3 years and contrast-agent changes dropped: the rules the pair table
+  and the development split were built with.
+- Exclusions: `max_displacement_mm` 3 (5 of 129 development sessions; the median is
+  0.91 mm). `min_aif_fit_r2_adj` and `min_qof_reliable_fraction` `not_applied`: a failed AIF
+  fit would drop the pair from every arm and hide the arm's failures (a 0.8 cutoff drops
+  16–32 sessions per arm), and no region's QoF-reliable fraction is below 0.5.
+- Split 0.5 with seed 20261130, the split already used; anything else re-splits subjects.
+- `confidence` 0.95.
+- `better_arm` margins 0.10 for the protocol-centred ICC difference and for the rho_age
+  difference. Not derived from data; development ICC intervals are about ±0.3 wide.
+
+With these rules on development pairs (a code check, not a logged result) no arm is
+`better` on the primary endpoint: no wSD² difference interval lies below 0.
 
 ## Status
 - 2026-11-30: code and tests (71 passing). Smoke run (82a0125, 1a10781) on six development
