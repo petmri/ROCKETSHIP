@@ -611,6 +611,76 @@ def analyse(
             "pairs": pair_rows, "dropped": dropped}
 
 
+def _icc_pooled_regions(*arrays: np.ndarray) -> float:
+    """ICC(2,1) with each region's pair as its own row: arrays are first_r1, second_r1, first_r2, ..."""
+    firsts, seconds = arrays[0::2], arrays[1::2]
+    return rp.icc_2_1(np.concatenate(firsts), np.concatenate(seconds))
+
+
+def _icc_pooled_regions_centred(*arrays: np.ndarray) -> float:
+    """As _icc_pooled_regions, after removing each region's mean (both sessions) from its rows."""
+    centred = []
+    for first, second in zip(arrays[0::2], arrays[1::2]):
+        centre = np.concatenate([first, second]).mean()
+        centred += [first - centre, second - centre]
+    return _icc_pooled_regions(*centred)
+
+
+def icc_breakdown(
+    pair_rows: Sequence[Mapping[str, Any]],
+    pairs: Sequence[Mapping[str, Any]],
+    *,
+    confidence: float,
+    n_boot: int = 2000,
+    seed: int = 0,
+    min_pairs: int = MIN_STRATUM_PAIRS,
+) -> List[Dict[str, Any]]:
+    """ICC(2,1) per arm and parameter for GM, WM and both regions pooled, overall and by site.
+
+    ``pair_rows`` are analyse()'s pair values (after any harmonisation and outlier removal).
+    Site groups use same_protocol pairs, whose two sessions share a site; sites with fewer than
+    ``min_pairs`` pairs are skipped. "GM+WM" adds both regions' pairs of a subject as separate
+    rows of one ICC (subjects with both regions only); its bootstrap resamples subjects, so a
+    subject's two rows stay together. Because the regions differ in level, the pooled ICC
+    counts that difference as between-row spread; ``ICC_region_centred`` removes each region's
+    mean first. Intervals: percentile bootstrap, stratified by first-session protocol overall.
+    """
+    meta = {(str(p["subject"]), str(p["pair_class"])): p for p in pairs}
+    values: Dict[Tuple[str, str, str, str], Dict[str, Dict[str, Tuple[float, float]]]] = {}
+    for row in pair_rows:
+        key = (str(row["pair_class"]), str(row["arm"]), str(row["model"]), str(row["parameter"]))
+        values.setdefault(key, {}).setdefault(str(row["region"]), {})[str(row["subject"])] = (
+            float(row["first"]), float(row["second"]))
+    out: List[Dict[str, Any]] = []
+    for (pair_class, arm, model, parameter), by_region in sorted(values.items()):
+        regions = sorted(by_region)
+        subjects_all = sorted({s for r in regions for s in by_region[r]})
+        sites: Dict[str, List[str]] = {"all": subjects_all}
+        if pair_class == "same_protocol":
+            for subject in subjects_all:
+                sites.setdefault(str(meta[(subject, pair_class)]["site_a"]), []).append(subject)
+        for site, members in sites.items():
+            labels = {"pair_class": pair_class, "arm": arm, "model": model, "parameter": parameter, "site": site}
+            for region_set in [[r] for r in regions] + ([regions] if len(regions) > 1 else []):
+                kept = [s for s in members if all(s in by_region[r] for r in region_set)]
+                if len(kept) < min_pairs:
+                    continue
+                arrays = []
+                for r in region_set:
+                    arrays += [np.array([by_region[r][s][0] for s in kept]), np.array([by_region[r][s][1] for s in kept])]
+                strata = bootstrap_strata([meta[(s, pair_class)] for s in kept]) if site == "all" else None
+                row: Dict[str, Any] = {**labels, "regions": "+".join(region_set), "n_pairs": len(kept),
+                                       "n_points": len(kept) * len(region_set)}
+                row["ICC"] = _icc_pooled_regions(*arrays)
+                row["ICC_ci_low"], row["ICC_ci_high"] = _ci(_icc_pooled_regions, arrays, strata, confidence, n_boot, seed)
+                if len(region_set) > 1:
+                    row["ICC_region_centred"] = _icc_pooled_regions_centred(*arrays)
+                    row["ICC_region_centred_ci_low"], row["ICC_region_centred_ci_high"] = _ci(
+                        _icc_pooled_regions_centred, arrays, strata, confidence, n_boot, seed)
+                out.append(row)
+    return out
+
+
 def synthetic_rows(
     pairs: Sequence[Mapping[str, Any]], noise_by_arm: Mapping[str, float], *,
     change_sd: float = 0.5, change_per_year: float = 0.2, between_sd: float = 2.0, seed: int = 0,
@@ -639,6 +709,10 @@ METRIC_COLUMNS = (
     "wSD_centered_ci_high", "max_pair_share", "mean_change_per_year", "wCV_log", "ICC_2_1", "ICC_2_1_ci_low",
     "ICC_2_1_ci_high", "ICC_protocol_centred", "ICC_protocol_centred_ci_low", "ICC_protocol_centred_ci_high",
     "rho_age", "BA_bias", "BA_loa_low", "BA_loa_high", "BA_spread_vs_mean_p",
+)
+ICC_BREAKDOWN_COLUMNS = (
+    "pair_class", "arm", "model", "parameter", "site", "regions", "n_pairs", "n_points",
+    "ICC", "ICC_ci_low", "ICC_ci_high", "ICC_region_centred", "ICC_region_centred_ci_low", "ICC_region_centred_ci_high",
 )
 BY_PROTOCOL_COLUMNS = (
     *GROUP_KEYS, "protocol_a", "n", "mean", "wSD_centered", "ICC_2_1", "ICC_2_1_ci_low", "ICC_2_1_ci_high",
@@ -674,6 +748,8 @@ def write_report(
     ts.write_table(out_dir / "contrasts.csv", results["contrasts"], CONTRAST_COLUMNS)
     ts.write_table(out_dir / "pairs.csv", results["pairs"], (*GROUP_KEYS, "subject", "years", "first", "second"))
     ts.write_table(out_dir / "dropped.csv", results["dropped"], (*GROUP_KEYS, "subject", "reason"))
+    breakdown = results.get("icc_breakdown", [])
+    ts.write_table(out_dir / "icc_breakdown.csv", breakdown, ICC_BREAKDOWN_COLUMNS)
     for name, (table_rows, columns) in (extra_tables or {}).items():
         ts.write_table(out_dir / name, table_rows, columns)
     ts.write_table(out_dir / "low_kept_fraction.csv", low_kept,
@@ -720,6 +796,12 @@ def write_report(
         "ICC_protocol_centred: ICC(2,1) after each session is centred on its protocol's mean, so a "
         "difference in level between protocols does not count as between-subject spread.", "",
         ts._markdown_table(results["metrics"], short_metrics),
+        "## ICC by site and with GM and WM pooled (same_protocol)", "",
+        "GM+WM: both regions' pairs as separate rows of one ICC; region-centred removes the GM-WM "
+        "level difference. Full table, with intervals and cross_site: icc_breakdown.csv.", "",
+        ts._markdown_table([r for r in breakdown if r["pair_class"] == "same_protocol"],
+                           ("arm", "parameter", "site", "regions", "n_pairs", "ICC", "ICC_ci_low", "ICC_ci_high",
+                            "ICC_region_centred")),
         "## Repeatability within each first-session protocol", "",
         f"Protocols with at least {MIN_STRATUM_PAIRS} pairs; unstratified bootstrap within the protocol.", "",
         ts._markdown_table(results.get("by_protocol", []),

@@ -261,6 +261,29 @@ def test_combat_leaves_out_batches_too_small_to_tell_from_their_subject():
     assert len(out) == 2 * 20
 
 
+def test_icc_breakdown_by_site_and_pooled_regions():
+    rng = np.random.default_rng(8)
+    pairs, rows = [], []
+    for i in range(60):
+        site = "S1" if i < 30 else "S2"
+        subject = f"sub-{i:02d}"
+        pairs.append({"subject": subject, "pair_class": "same_protocol", "site_a": site, "site_b": site,
+                      "protocol_a": "P", "protocol_b": "P"})
+        truth = rng.normal(0, 1.0 if site == "S1" else 0.2)  # S1 subjects differ, S2 subjects do not
+        for region, level in (("GM", 10.0), ("WM", 5.0)):
+            a, b = level + truth + rng.normal(0, 0.3, 2)
+            rows.append({"pair_class": "same_protocol", "arm": "x", "model": "patlak", "region": region,
+                         "parameter": "Ktrans", "subject": subject, "first": a, "second": b})
+    out = ss.icc_breakdown(rows, pairs, confidence=0.95, n_boot=200)
+    by = {(r["site"], r["regions"]): r for r in out}
+    assert by[("S1", "GM")]["ICC"] > 0.7 and by[("S2", "GM")]["ICC"] < 0.5
+    pooled = by[("all", "GM+WM")]
+    assert pooled["n_pairs"] == 60 and pooled["n_points"] == 120
+    assert pooled["ICC"] > 0.95  # the 5-unit GM-WM level difference looks like subject spread
+    assert pooled["ICC_region_centred"] < pooled["ICC"]
+    assert pooled["ICC_ci_low"] <= pooled["ICC"] <= pooled["ICC_ci_high"]
+
+
 def test_protocol_levels_pool_rare_protocols():
     assert ss.protocol_levels(["A"] * 5 + ["B"] * 2) == ["A"] * 5 + ["pooled"] * 2
 

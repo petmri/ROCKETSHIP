@@ -196,6 +196,9 @@ def cmd_analyse(args: argparse.Namespace) -> int:
         primary_endpoint={**(ts._lookup(prereg, "primary_endpoint") or {})},
         icc=icc, better_arm=better_arm,
     )
+    results["icc_breakdown"] = ss.icc_breakdown(
+        results["pairs"], pairs, confidence=confidence, n_boot=args.n_boot,
+        seed=int(ts._lookup(prereg, "bootstrap.seed") or 0))
     below = ts._lookup(prereg, "regional_value.report_kept_fraction_below")
     low_kept = ss.low_kept_fraction([r for r in rows if (r["subject"], r["session"]) in analysed], float(below)) if below is not None else []
     notes = [f"mode: {args.mode}; reference arm: {reference}; {len(pairs)} pairs offered",
