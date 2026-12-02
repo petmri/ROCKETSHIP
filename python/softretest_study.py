@@ -21,7 +21,9 @@ Statistics: repeatability.py. Plan: project-management/projects/soft-test-retest
 
 from __future__ import annotations
 
+import contextlib
 import csv
+import io
 import json
 import math
 from pathlib import Path
@@ -38,7 +40,7 @@ PAIR_COLUMNS = (
     "protocol_a", "protocol_b", "relaxivity_a", "relaxivity_b", "age_a", "split",
 )
 GROUP_KEYS = ("pair_class", "arm", "model", "region", "parameter")
-MODES = ("synthetic", "development", "held_out")
+MODES = ("synthetic", "development", "held_out", "pooled")
 PAIR_CLASSES = ("same_protocol", "cross_site")
 REQUIRED_DECISIONS = (
     "reference_arm", "primary_endpoint.model", "primary_endpoint.region",
@@ -223,6 +225,142 @@ def low_kept_fraction(rows: Sequence[Mapping[str, Any]], below: float) -> List[D
             out.append({k: row[k] for k in ("subject", "session", "pipeline", "model", "region")}
                        | {"n_voxels": int(n_voxels), "n_used": int(n_used), "kept_fraction": n_used / n_voxels})
     return out
+
+
+# --------------------------------------------------------------------------- outliers and harmonisation
+
+DISPLAY_SCALE = {"Ktrans": 1e3, "vp": 1e2}  # Ktrans in 1e-3 /min and vp in % (the units the lab reports)
+
+
+def remove_outliers(
+    rows: Sequence[Mapping[str, Any]], z_threshold: float = 3.0,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Drop session values more than ``z_threshold`` SD from the mean of their group.
+
+    A group is one arm, model, region and parameter over every session in ``rows``; the rule
+    is the lab's (in-house_toolbox pipeline_paper_utils.remove_outliers: |z| >= 3 removed,
+    two-sided, sample SD). A dropped value removes that session's pair for that measure in
+    that arm only; contrasts then use the pairs both arms still have. Returns (kept, log).
+    """
+    groups: Dict[Tuple[str, ...], List[Mapping[str, Any]]] = {}
+    for row in rows:
+        groups.setdefault((str(row["pipeline"]), str(row["model"]), str(row["region"]), str(row["parameter"])), []).append(row)
+    kept: List[Dict[str, Any]] = []
+    log: List[Dict[str, Any]] = []
+    for group, members in groups.items():
+        values = np.array([_num(r["value"]) for r in members])
+        finite = values[np.isfinite(values)]
+        mean = float(finite.mean()) if finite.size else math.nan
+        sd = float(finite.std(ddof=1)) if finite.size > 1 else math.nan
+        for row, value in zip(members, values):
+            z = (value - mean) / sd if sd and math.isfinite(sd) and sd > 0 else 0.0
+            if math.isfinite(value) and abs(z) >= z_threshold:
+                log.append({"subject": row["subject"], "session": row["session"], "pipeline": group[0],
+                            "model": group[1], "region": group[2], "parameter": group[3],
+                            "value": value, "z": z, "mean": mean, "sd": sd})
+            else:
+                kept.append(dict(row))
+    return kept, log
+
+
+def combat_harmonise(
+    rows: Sequence[Mapping[str, Any]],
+    sessions: Mapping[Tuple[str, str], Mapping[str, Any]],
+    *,
+    batch: str = "site",
+    log_shift: float = 0.1,
+    min_batch_sessions: int = 5,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Remove scanner/site effects with neuroCombat, the way the lab's pipeline paper does.
+
+    in-house_toolbox pipeline_paper_analysis.harmonize_data: values are log-transformed with a
+    shift of 0.1 (in display units: Ktrans 1e-3 /min, vp %), harmonised with neuroCombat
+    (parametric empirical Bayes; batch = ``batch`` column of ``sessions``; age continuous and
+    sex categorical kept as biological covariates), then transformed back. One neuroCombat fit
+    per arm, model and parameter, with the regions as features, over every session that has
+    all of them. Each fit adjusts both the location and the scale of each batch.
+
+    Sessions are left out (and logged) when a feature is missing, age, sex or batch is
+    missing, or their batch has fewer than ``min_batch_sessions`` sessions: a batch of one
+    subject cannot be told apart from that subject. Returns (rows, dropped log, batch
+    estimates).
+    """
+    try:
+        import pandas as pd
+        from neuroCombat import neuroCombat
+    except ImportError as error:  # optional: only this analysis needs them
+        raise SystemExit("ComBat harmonisation needs neuroCombat and pandas (pip install neuroCombat pandas)") from error
+
+    groups: Dict[Tuple[str, str, str], Dict[Tuple[str, str], Dict[str, Mapping[str, Any]]]] = {}
+    for row in rows:
+        key = (str(row["pipeline"]), str(row["model"]), str(row["parameter"]))
+        groups.setdefault(key, {}).setdefault((str(row["subject"]), str(row["session"])), {})[str(row["region"])] = row
+    out: List[Dict[str, Any]] = []
+    dropped: List[Dict[str, Any]] = []
+    estimates: List[Dict[str, Any]] = []
+    for (arm, model, parameter), by_session in sorted(groups.items()):
+        regions = sorted({region for regs in by_session.values() for region in regs})
+        scale = DISPLAY_SCALE.get(parameter, 1.0)
+
+        def reason(key: Tuple[str, str], regs: Mapping[str, Any]) -> str:
+            meta = sessions.get(key, {})
+            if set(regs) != set(regions) or not all(math.isfinite(_num(regs[r]["value"])) for r in regions):
+                return "a region value is missing"
+            if not math.isfinite(_num(meta.get("age"))) or str(meta.get("sex", "")) in ("", "n/a", "nan"):
+                return "age or sex missing"
+            if not meta.get(batch):
+                return f"{batch} missing"
+            if any(_num(regs[r]["value"]) * scale + log_shift <= 0 for r in regions):
+                return "value below -shift (log undefined)"
+            return ""
+
+        usable = {k: regs for k, regs in by_session.items() if not reason(k, regs)}
+        counts: Dict[str, int] = {}
+        for key in usable:
+            counts[str(sessions[key][batch])] = counts.get(str(sessions[key][batch]), 0) + 1
+        small = {b for b, n in counts.items() if n < min_batch_sessions}
+        for key, regs in by_session.items():
+            why = reason(key, regs) or (f"{batch} {sessions[key][batch]} has under {min_batch_sessions} sessions"
+                                        if str(sessions[key][batch]) in small else "")
+            if why:
+                dropped += [{"subject": key[0], "session": key[1], "pipeline": arm, "model": model,
+                             "parameter": parameter, "reason": why}]
+        keys = sorted(k for k in usable if str(sessions[k][batch]) not in small)
+        if len({str(sessions[k][batch]) for k in keys}) < 2:
+            out += [dict(usable[k][r]) for k in keys for r in regions]
+            continue
+        data = np.array([[math.log(_num(usable[k][r]["value"]) * scale + log_shift) for k in keys] for r in regions])
+        covars = pd.DataFrame({
+            "batch": [str(sessions[k][batch]) for k in keys],
+            "age": [_num(sessions[k]["age"]) for k in keys],
+            "sex": [str(sessions[k]["sex"]) for k in keys],
+        })
+        with contextlib.redirect_stdout(io.StringIO()):  # neuroCombat prints progress
+            fit = neuroCombat(dat=data, covars=covars, batch_col="batch", categorical_cols=["sex"],
+                              continuous_cols=["age"], eb=True, parametric=True)
+        harmonised = (np.exp(np.asarray(fit["data"])) - log_shift) / scale
+        for j, k in enumerate(keys):
+            for i, r in enumerate(regions):
+                out.append({**usable[k][r], "value": float(harmonised[i, j]), "value_raw": usable[k][r]["value"]})
+        batches = list(fit["estimates"]["batches"])
+        for b_index, name in enumerate(batches):
+            for i, r in enumerate(regions):
+                estimates.append({"pipeline": arm, "model": model, "parameter": parameter, "region": r, "batch": name,
+                                  "n_sessions": counts[str(name)],
+                                  "gamma_star": float(np.asarray(fit["estimates"]["gamma.star"])[b_index, i]),
+                                  "delta_star": float(np.asarray(fit["estimates"]["delta.star"])[b_index, i])})
+    return out, dropped, estimates
+
+
+def session_covariates(
+    session_table: Sequence[Mapping[str, Any]], participants: Sequence[Mapping[str, Any]],
+) -> Dict[Tuple[str, str], Dict[str, Any]]:
+    """Per session: site, protocol and age from the session table, sex from participants.tsv."""
+    sex = {str(r["participant_id"]): str(r.get("sex", "")) for r in participants}
+    return {(str(r["subject"]), str(r["session"])): {
+        "site": r.get("site", ""), "protocol": r.get("protocol", ""), "age": _num(r.get("age")),
+        "sex": sex.get(str(r["subject"]), ""),
+    } for r in session_table}
 
 
 def assign_split(pairs: List[Dict[str, Any]], development_fraction: float, seed: int) -> None:
@@ -517,6 +655,7 @@ BANNERS = {
     "synthetic": "SYNTHETIC DATA -- generated values with known noise per arm, not measurements.",
     "development": "DEVELOPMENT SUBJECTS ONLY -- for choosing and tuning arms. Not the reported result.",
     "held_out": "HELD-OUT SUBJECTS -- pre-registration complete and signed off.",
+    "pooled": "EXPLORATORY -- development and held-out subjects pooled; rules set on the command line, not pre-registered.",
 }
 
 
@@ -524,6 +663,8 @@ def write_report(
     out_dir: Path, results: Mapping[str, List[Dict[str, Any]]], *, mode: str,
     exclusions: Sequence[Mapping[str, Any]] = (), notes: Sequence[str] = (),
     low_kept: Sequence[Mapping[str, Any]] = (), low_kept_below: Optional[float] = None,
+    extra_tables: Optional[Mapping[str, Tuple[Sequence[Mapping[str, Any]], Sequence[str]]]] = None,
+    extra_sections: Sequence[str] = (),
 ) -> Path:
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}")
@@ -533,6 +674,8 @@ def write_report(
     ts.write_table(out_dir / "contrasts.csv", results["contrasts"], CONTRAST_COLUMNS)
     ts.write_table(out_dir / "pairs.csv", results["pairs"], (*GROUP_KEYS, "subject", "years", "first", "second"))
     ts.write_table(out_dir / "dropped.csv", results["dropped"], (*GROUP_KEYS, "subject", "reason"))
+    for name, (table_rows, columns) in (extra_tables or {}).items():
+        ts.write_table(out_dir / name, table_rows, columns)
     ts.write_table(out_dir / "low_kept_fraction.csv", low_kept,
                    ("subject", "session", "pipeline", "model", "region", "n_voxels", "n_used", "kept_fraction"))
     ts.write_table(out_dir / "exclusions.csv", exclusions, ("subject", "session", "rater", "model", "region", "rule", "detail"))
@@ -567,6 +710,7 @@ def write_report(
         *([f"## Dominated by one pair ({len(warnings)})", "",
            f"These results depend mostly on one pair (share > {DOMINANT_PAIR_SHARE:.0%}); check it before reading them.", "",
            *[f"- {w}" for w in warnings], ""] if warnings else []),
+        *extra_sections,
         *low_kept_text,
         "## Arms against the reference", "",
         "wSD2_diff < 0: the arm adds less measurement variance than the reference (real change cancels).",

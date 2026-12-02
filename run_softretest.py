@@ -99,6 +99,10 @@ def ktrans_floor(text: str) -> Optional[float]:
     return None if text.lower() in ("none", "off") else float(text)
 
 
+def threshold_or_off(text: str) -> Any:
+    return ts.NOT_APPLIED if text.lower() in ("none", "off", ts.NOT_APPLIED) else float(text)
+
+
 def cmd_analyse(args: argparse.Namespace) -> int:
     prereg = ts.load_prereg(args.prereg)
     if args.mode == "held_out":
@@ -114,7 +118,8 @@ def cmd_analyse(args: argparse.Namespace) -> int:
         reference = "reference"
         qc: List[Dict[str, Any]] = []
     else:
-        pairs = [p for p in pairs if p["split"] == args.mode]
+        if args.mode != "pooled":
+            pairs = [p for p in pairs if p["split"] == args.mode]
         rows = ts.read_roi_table(args.tables / "roi_medians.csv")
         floor = ss.decision(prereg, "regional_value.ktrans_floor", args.mode, used)
         provenance_path = args.tables / "provenance.json"
@@ -130,9 +135,48 @@ def cmd_analyse(args: argparse.Namespace) -> int:
             raise SystemExit("no reference arm: set reference_arm in the pre-registration or pass --reference-arm")
     thresholds = {k: ss.decision(prereg, f"exclusions.{k}", args.mode, used)
                   for k in ("max_displacement_mm", "min_aif_fit_r2_adj", "min_qof_reliable_fraction")}
+    pooled_options = ("max_displacement_mm", "min_aif_r2", "harmonise", "outlier_z", "icc")
+    if args.mode != "pooled" and any(getattr(args, k) is not None for k in pooled_options):
+        raise SystemExit("--max-displacement-mm, --min-aif-r2, --harmonise, --outlier-z and --icc are for --mode pooled only")
+    if args.mode == "pooled":
+        if args.max_displacement_mm is not None:
+            thresholds["max_displacement_mm"] = args.max_displacement_mm
+        if args.min_aif_r2 is not None:
+            thresholds["min_aif_fit_r2_adj"] = args.min_aif_r2
+        notes_extra.append("exclusions: " + ", ".join(f"{k} {v}" for k, v in thresholds.items()))
     rows, exclusions = ts.apply_exclusions(rows, qc, thresholds)
+    analysed = {(p["subject"], s) for p in pairs for s in (p["session_a"], p["session_b"])}
+    rows = [r for r in rows if (r["subject"], r["session"]) in analysed]
+    extra_tables: Dict[str, Any] = {}
+    extra_sections: List[str] = []
+    if args.mode == "pooled" and (args.harmonise or "none") == "combat":
+        if not (args.sessions_table and args.participants):
+            raise SystemExit("--harmonise combat needs --sessions-table and --participants (for site, age and sex)")
+        covariates = ss.session_covariates(ss.read_tsv(args.sessions_table), ss.read_tsv(args.participants))
+        rows, combat_dropped, estimates = ss.combat_harmonise(rows, covariates, batch=args.combat_batch)
+        extra_tables["combat_dropped.csv"] = (combat_dropped, ("subject", "session", "pipeline", "model", "parameter", "reason"))
+        extra_tables["combat_estimates.csv"] = (estimates, ("pipeline", "model", "parameter", "region", "batch",
+                                                            "n_sessions", "gamma_star", "delta_star"))
+        reasons: Dict[str, int] = {}
+        for d in combat_dropped:
+            reasons[d["reason"]] = reasons.get(d["reason"], 0) + 1
+        notes_extra.append(f"ComBat (neuroCombat, parametric EB, batch = {args.combat_batch}, covariates age and sex, "
+                           f"log shift 0.1 in 1e-3/min and %): session values left out: {reasons or 'none'}")
+    if args.mode == "pooled" and args.outlier_z is not None:
+        rows, outliers = ss.remove_outliers(rows, args.outlier_z)
+        extra_tables["outliers.csv"] = (outliers, ("subject", "session", "pipeline", "model", "region", "parameter",
+                                                   "value", "z", "mean", "sd"))
+        counts: Dict[Tuple[str, str, str], int] = {}
+        for o in outliers:
+            key = (o["pipeline"], o["region"], o["parameter"])
+            counts[key] = counts.get(key, 0) + 1
+        extra_sections += [f"## Outliers removed (|z| >= {args.outlier_z:g}): {len(outliers)}", "",
+                           ts._markdown_table([{"arm": a, "region": r, "parameter": q, "sessions": n}
+                                               for (a, r, q), n in sorted(counts.items())],
+                                              ("arm", "region", "parameter", "sessions"))]
+        notes_extra.append(f"outlier filter: |z| >= {args.outlier_z:g} per arm, region and parameter, after harmonisation")
     confidence = float(ss.decision(prereg, "confidence", args.mode, used))
-    icc = ss.decision(prereg, "icc", args.mode, used)
+    icc = args.icc if args.mode == "pooled" and args.icc else ss.decision(prereg, "icc", args.mode, used)
     better_arm = {k: ts._lookup(prereg, f"better_arm.{k}") for k in ("icc_diff_margin", "rho_age_diff_margin")}
     results = ss.analyse(
         rows, pairs, reference_arm=reference, confidence=confidence, n_boot=args.n_boot,
@@ -141,14 +185,14 @@ def cmd_analyse(args: argparse.Namespace) -> int:
         icc=icc, better_arm=better_arm,
     )
     below = ts._lookup(prereg, "regional_value.report_kept_fraction_below")
-    analysed = {(p["subject"], s) for p in pairs for s in (p["session_a"], p["session_b"])}
     low_kept = ss.low_kept_fraction([r for r in rows if (r["subject"], r["session"]) in analysed], float(below)) if below is not None else []
     notes = [f"mode: {args.mode}; reference arm: {reference}; {len(pairs)} pairs offered",
              f"ROCKETSHIP {version.build_identity().get('git_revision')}"]
     notes += [f"ICC for the flattening guard: {icc}", *notes_extra]
     notes += [f"placeholder (undecided in the pre-registration): {u}" for u in used]
     path = ss.write_report(args.out, results, mode=args.mode, exclusions=exclusions, notes=notes,
-                           low_kept=low_kept, low_kept_below=float(below) if below is not None else None)
+                           low_kept=low_kept, low_kept_below=float(below) if below is not None else None,
+                           extra_tables=extra_tables, extra_sections=extra_sections)
     print(f"report: {path}")
     return 0
 
@@ -208,6 +252,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     a.add_argument("--reference-arm", help="Used only while the pre-registration leaves it undecided.")
     a.add_argument("--n-boot", type=int, default=2000)
     a.add_argument("--out", type=Path, required=True)
+    x = a.add_argument_group("pooled mode only (exploratory; the pre-registration gives the rest)")
+    x.add_argument("--max-displacement-mm", type=threshold_or_off, help="Motion exclusion threshold, or 'none'.")
+    x.add_argument("--min-aif-r2", type=threshold_or_off, help="AIF-fit adjusted R2 exclusion threshold, or 'none'.")
+    x.add_argument("--harmonise", choices=("none", "combat"), help="Site harmonisation of session values.")
+    x.add_argument("--combat-batch", default="site", choices=("site", "protocol"))
+    x.add_argument("--sessions-table", type=Path, help="soft/session_table.tsv (site, protocol, age).")
+    x.add_argument("--participants", type=Path, help="BIDS participants.tsv (sex).")
+    x.add_argument("--outlier-z", type=float, help="Drop session values with |z| at or above this (the lab uses 3).")
+    x.add_argument("--icc", choices=sorted(ss.ICC_KINDS), help="ICC kind for the contrasts' guard.")
     a.set_defaults(func=cmd_analyse)
 
     s = sub.add_parser("selfcheck", help="End-to-end check on generated data with known answers.")

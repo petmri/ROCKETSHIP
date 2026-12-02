@@ -212,6 +212,55 @@ def test_verdict_uses_the_preregistered_icc_and_margins():
         ss.analyse(rows, pairs, reference_arm="ref", confidence=0.95, n_boot=10, icc="median")
 
 
+def test_remove_outliers_drops_values_three_sd_from_their_group_only():
+    rows = [{"subject": f"s{i}", "session": "a", "pipeline": arm, "model": "patlak", "region": "GM",
+             "parameter": "Ktrans", "value": 1.0 + 0.01 * (i % 5)} for i in range(30) for arm in ("x", "y")]
+    rows[0]["value"] = 50.0  # arm x, subject s0
+    kept, log = ss.remove_outliers(rows, 3.0)
+    assert [(o["pipeline"], o["subject"]) for o in log] == [("x", "s0")]
+    assert len(kept) == len(rows) - 1 and log[0]["z"] >= 3
+
+
+def test_combat_removes_a_site_offset_and_scale_but_keeps_subject_order():
+    pytest.importorskip("neuroCombat")
+    rng = np.random.default_rng(5)
+    rows, sessions = [], {}
+    for i in range(80):
+        site = "A" if i < 40 else "B"
+        truth = rng.normal(0.5, 0.1)
+        sessions[(f"s{i}", "ses-01")] = {"site": site, "age": 60 + i % 20, "sex": "F" if i % 2 else "M"}
+        for region, factor in (("GM", 1.0), ("WM", 0.6)):
+            value = truth * factor * (2.0 if site == "B" else 1.0)  # site B reads twice as high
+            rows.append({"subject": f"s{i}", "session": "ses-01", "pipeline": "arm", "model": "patlak",
+                         "region": region, "parameter": "Ktrans", "value": value * 1e-3})
+    sessions[("s0", "ses-01")]["sex"] = ""  # no sex: left out of harmonisation
+    out, dropped, estimates = ss.combat_harmonise(rows, sessions, batch="site")
+    assert [d["reason"] for d in dropped] == ["age or sex missing"]
+    gm = {r["subject"]: r["value"] for r in out if r["region"] == "GM"}
+    a = np.array([gm[f"s{i}"] for i in range(1, 40)])
+    b = np.array([gm[f"s{i}"] for i in range(40, 80)])
+    assert abs(np.median(b) / np.median(a) - 1) < 0.1  # the doubling is gone
+    raw = {r["subject"]: r["value"] for r in rows if r["region"] == "GM"}
+    order = [f"s{i}" for i in range(40, 80)]
+    rank = np.corrcoef(np.argsort(np.argsort([gm[s] for s in order])), np.argsort(np.argsort([raw[s] for s in order])))[0, 1]
+    assert rank > 0.95  # subject order survives (age is a kept covariate, so near-ties may swap)
+    assert {e["batch"] for e in estimates} == {"A", "B"}
+
+
+def test_combat_leaves_out_batches_too_small_to_tell_from_their_subject():
+    pytest.importorskip("neuroCombat")
+    rows, sessions = [], {}
+    for i in range(23):
+        site = "A" if i < 10 else ("B" if i < 20 else "C")
+        sessions[(f"s{i}", "x")] = {"site": site, "age": 70.0, "sex": "F"}
+        rows += [{"subject": f"s{i}", "session": "x", "pipeline": "arm", "model": "patlak", "region": r,
+                  "parameter": "vp", "value": 0.01 + 0.001 * i} for r in ("GM", "WM")]
+    sessions[("s3", "x")]["age"] = 65.0
+    out, dropped, _ = ss.combat_harmonise(rows, sessions, batch="site", min_batch_sessions=5)
+    assert {d["subject"] for d in dropped} == {"s20", "s21", "s22"}
+    assert len(out) == 2 * 20
+
+
 def test_protocol_levels_pool_rare_protocols():
     assert ss.protocol_levels(["A"] * 5 + ["B"] * 2) == ["A"] * 5 + ["pooled"] * 2
 
@@ -236,8 +285,10 @@ def test_max_pair_share_flags_one_dominant_pair():
 
 def test_held_out_is_refused_until_the_prereg_is_complete():
     prereg = json.loads((REPO_ROOT / "project-management/projects/soft-test-retest/prereg.json").read_text())
-    with pytest.raises(ts.BlindingError):
-        ss.require_held_out(prereg)
+    ss.require_held_out(prereg)  # the committed pre-registration is complete and signed off
+    unsigned = {**prereg, "signed_off": {"by": None, "date": None}}
+    with pytest.raises(ts.BlindingError, match="signed_off.by"):
+        ss.require_held_out(unsigned)
     used = []
     assert ss.decision(prereg, "confidence", "development", used) == 0.95 or used
     with pytest.raises(ts.BlindingError):
