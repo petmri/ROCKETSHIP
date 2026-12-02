@@ -184,3 +184,11 @@ python run_softretest.py analyse --mode development --tables $SOFT/soft/tables \
   Ktrans ICC, but `square_fitness` adds vp variance. The predicted baseline end equals
   ROCKETSHIP's own `tv` detection in 117 of 129 sessions, so that arm is almost its parent.
   Cross-site results are driven by one pair.
+- 2026-12-01: r3 of the development analysis with DCEPrep's regional rule (method point 6)
+  and protocol-level ICCs (point 7), at 1df7bd1: tables `soft/tables_dceprep-rule`, report
+  `soft/reports/2026-12-01_development_r3`; r2 is superseded. Results in eLabFTW experiment 34.
+  In short: no Ktrans median is at the floor any more, and the r2 findings that
+  `square_fitness` adds vp variance and significantly raises GM Ktrans ICC do not hold under
+  the rule. Much of every pooled ICC is the GE10/SIE16 offset; within a protocol, Ktrans ICC
+  is about 0–0.13 with the production mask and 0.1–0.36 with the `steady_state` masks.
+  `ss-top20` lowers WM vp variance on same-protocol pairs.
