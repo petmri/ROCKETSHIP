@@ -143,26 +143,29 @@ python run_softretest.py analyse --mode development --tables $SOFT/soft/tables \
 `$BIDS/derivatives/rocketship-softretest`. A session fits in about 8 s on the RTX 5090.
 
 ## Decisions for `prereg.json` (before held_out)
-- Reference arm and primary endpoint. Proposal was `autoaif-top20`; Patlak WM Ktrans,
-  `same_protocol`. With the all-voxel median, WM Ktrans sat at or below 1e-6 (the fit's
-  floor) in 43–49 of 129 sessions and had ICC near 0.15 in every arm. DCEPrep's floor rule
-  (method point 6) removes the floor values; whether WM Ktrans is then a usable endpoint is
-  in the r3 development report. Also decide whether the primary ICC is pooled or
-  protocol-centred.
-- Cross-site pairs that change protocol. 5 of the 27 development cross-site pairs also
-  change protocol (4 SIE10→SIE16, 1 GE16→SIE16), and the GE16 pair alone holds 57–84% of the
-  WM Ktrans variance. Proposal: limit `cross_site` to same-protocol pairs, or report
-  vendor changes as their own class.
-- Pairing window. Proposal: 0.25–3 years, which keeps 91 same-protocol pairs. Of the 36
-  candidate pairs it rejects, 28 are 3–5 years apart and 8 more than 5; none is under
-  0.25 years. Widening to 5 years adds at most 28, across both classes.
-- Contrast-agent changes: drop (proposal) or keep as their own class.
-- QC exclusions: motion, AIF fit adjusted R², QoF-reliable fraction.
-- Development fraction and seed. Proposal: one half, so each side has about 45
-  same-protocol pairs.
-- Confidence level (0.95 proposed) and what counts as a better arm. Proposal:
-  `wSD2_diff` upper limit below 0, and `ICC_diff` and `rho_age_diff` lower limits not below
-  pre-set margins.
+Decided 2026-12-01 (recorded in `prereg.json`; eLabFTW decision entry
+`softretest/decision-prereg-2026-12-01`):
+- Regional value: DCEPrep's floor rule (`regional_value.ktrans_floor` 1e-5). Regions whose
+  Ktrans median uses under 20% of their voxels are listed in the report, not excluded.
+- ICC: `protocol_centred`, for the flattening guard and for reading repeatability.
+- Primary endpoint: Patlak GM Ktrans, `same_protocol`.
+- `cross_site` keeps only pairs with the same protocol in both sessions
+  (`pairing.allow_cross_site_protocol_change` false). Applied when the analysis reads the
+  pairs, so the subject split is unchanged.
+
+Still open:
+- Reference arm (proposal `autoaif-top20`, the production mask).
+- Pairing window `pairing.min_years`/`max_years`. The development split was made from
+  pairs built with 0.25–3 years; another window changes the pair table.
+- Contrast-agent changes `pairing.allow_relaxivity_change` (proposal: drop, as now).
+- QC exclusions: `max_displacement_mm`, `min_aif_fit_r2_adj`, `min_qof_reliable_fraction`
+  (a number, or `not_applied`).
+- Split `development_fraction` and `seed`. The split already used is 0.5 and 20261130;
+  any other value re-splits subjects and mixes development subjects into held-out.
+- `confidence` (proposal 0.95).
+- `better_arm.icc_diff_margin` and `rho_age_diff_margin`: how much ICC or age correlation
+  a better arm may lose.
+- `signed_off.by` and `date`.
 
 ## Status
 - 2026-11-30: code and tests (71 passing). Smoke run (82a0125, 1a10781) on six development

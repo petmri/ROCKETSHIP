@@ -43,13 +43,18 @@ PAIR_CLASSES = ("same_protocol", "cross_site")
 REQUIRED_DECISIONS = (
     "reference_arm", "primary_endpoint.model", "primary_endpoint.region",
     "primary_endpoint.parameter", "primary_endpoint.pair_class",
+    "regional_value.ktrans_floor", "regional_value.report_kept_fraction_below", "icc",
     "pairing.min_years", "pairing.max_years", "pairing.allow_relaxivity_change",
+    "pairing.allow_cross_site_protocol_change",
+    "better_arm.icc_diff_margin", "better_arm.rho_age_diff_margin",
     "exclusions.max_displacement_mm", "exclusions.min_aif_fit_r2_adj",
     "exclusions.min_qof_reliable_fraction", "split.development_fraction", "split.seed",
     "confidence", "signed_off.by", "signed_off.date",
 )
+ICC_KINDS = {"pooled": "ICC_diff", "protocol_centred": "ICC_protocol_centred_diff"}
 PLACEHOLDERS = {
     "pairing.min_years": 0.25, "pairing.max_years": 3.0, "pairing.allow_relaxivity_change": False,
+    "pairing.allow_cross_site_protocol_change": True, "icc": "pooled",
     "confidence": 0.95, "split.development_fraction": 0.5, "split.seed": 20261130,
 }
 
@@ -193,6 +198,33 @@ def build_pairs(
     return pairs, log
 
 
+def drop_protocol_changes(pairs: Sequence[Mapping[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Drop cross_site pairs whose protocol changed between sessions. Returns (kept, dropped).
+
+    Applied when the analysis reads pairs, not when they are built, so the subject split
+    made from the full pair table stays as it is.
+    """
+    kept: List[Dict[str, Any]] = []
+    dropped: List[Dict[str, Any]] = []
+    for pair in pairs:
+        changed = pair["pair_class"] == "cross_site" and str(pair["protocol_a"]) != str(pair["protocol_b"])
+        (dropped if changed else kept).append(dict(pair))
+    return kept, dropped
+
+
+def low_kept_fraction(rows: Sequence[Mapping[str, Any]], below: float) -> List[Dict[str, Any]]:
+    """Ktrans regions whose median uses fewer than ``below`` of the region's voxels (the floor rule)."""
+    out: List[Dict[str, Any]] = []
+    for row in rows:
+        if row["parameter"] != "Ktrans" or "n_used" not in row:
+            continue
+        n_voxels, n_used = _num(row["n_voxels"]), _num(row["n_used"])
+        if n_voxels > 0 and math.isfinite(n_used) and n_used / n_voxels < below:
+            out.append({k: row[k] for k in ("subject", "session", "pipeline", "model", "region")}
+                       | {"n_voxels": int(n_voxels), "n_used": int(n_used), "kept_fraction": n_used / n_voxels})
+    return out
+
+
 def assign_split(pairs: List[Dict[str, Any]], development_fraction: float, seed: int) -> None:
     """Set each pair's 'split' by subject, stratified by the first session's protocol."""
     stratum_of: Dict[str, str] = {}
@@ -279,6 +311,17 @@ def icc_protocol_centred(a: np.ndarray, b: np.ndarray, levels_a: np.ndarray, lev
     return rp.icc_2_1(a, b)
 
 
+def _protocol_codes(pairs: Sequence[Mapping[str, Any]]) -> Tuple[np.ndarray, np.ndarray]:
+    """Numeric protocol level of each pair's first and second session (rare protocols pooled)."""
+    levels = protocol_levels([str(p["protocol_a"]) for p in pairs] + [str(p["protocol_b"]) for p in pairs])
+    codes = {label: float(i) for i, label in enumerate(sorted(set(levels)))}
+    return (np.array([codes[x] for x in levels[:len(pairs)]]), np.array([codes[x] for x in levels[len(pairs):]]))
+
+
+def icc_protocol_centred_difference(new_a, new_b, ref_a, ref_b, level_a, level_b) -> float:
+    return icc_protocol_centred(new_a, new_b, level_a, level_b) - icc_protocol_centred(ref_a, ref_b, level_a, level_b)
+
+
 def _ci(statistic: Callable[..., float], arrays: Sequence[np.ndarray], strata: Sequence[str], confidence: float, n_boot: int, seed: int):
     return rp.bootstrap_ci(statistic, *arrays, n_boot=n_boot, confidence=confidence, seed=seed, strata=strata)
 
@@ -292,13 +335,22 @@ def analyse(
     n_boot: int = 2000,
     seed: int = 0,
     primary_endpoint: Optional[Mapping[str, Any]] = None,
+    icc: str = "pooled",
+    better_arm: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Metrics per (pair_class, arm, model, region, parameter) and contrasts with the reference arm.
 
     ``roi_rows`` use testretest_study's table, with the arm in the 'pipeline' column. Only
     pairs present in ``pairs`` are used, so the caller decides the split. Contrasts are made
     on the subjects every compared arm has, so arms are always compared on the same scans.
+
+    ``icc`` names the ICC the flattening guard uses ("pooled" or "protocol_centred"). With
+    ``better_arm`` margins ({"icc_diff_margin", "rho_age_diff_margin"}), each contrast gets a
+    verdict: "better" when the wSD^2-difference interval lies below 0 and the lower limits of
+    that ICC difference and of rho_age_diff are not below minus their margins.
     """
+    if icc not in ICC_KINDS:
+        raise ValueError(f"icc must be one of {sorted(ICC_KINDS)}")
     values = _values_by_session(roi_rows)
     by_class: Dict[str, List[Mapping[str, Any]]] = {}
     for pair in pairs:
@@ -342,10 +394,7 @@ def analyse(
             for name, statistic in (("wSD_centered", rp.within_subject_sd_centered), ("ICC_2_1", rp.icc_2_1)):
                 low, high = _ci(statistic, (a, b), strata, confidence, n_boot, seed)
                 row[f"{name}_ci_low"], row[f"{name}_ci_high"] = low, high
-            levels = protocol_levels([str(p["protocol_a"]) for p in kept] + [str(p["protocol_b"]) for p in kept])
-            codes = {label: float(i) for i, label in enumerate(sorted(set(levels)))}
-            level_a = np.array([codes[x] for x in levels[:len(kept)]])
-            level_b = np.array([codes[x] for x in levels[len(kept):]])
+            level_a, level_b = _protocol_codes(kept)
             row["ICC_protocol_centred"] = icc_protocol_centred(a, b, level_a, level_b)
             row["ICC_protocol_centred_ci_low"], row["ICC_protocol_centred_ci_high"] = _ci(
                 icc_protocol_centred, (a, b, level_a, level_b), strata, confidence, n_boot, seed)
@@ -396,6 +445,10 @@ def analyse(
             ):
                 out[name] = statistic(*arrays)
                 out[f"{name}_ci_low"], out[f"{name}_ci_high"] = _ci(statistic, arrays, strata, confidence, n_boot, seed)
+            levelled = (*arrays, *_protocol_codes(common))
+            out["ICC_protocol_centred_diff"] = icc_protocol_centred_difference(*levelled)
+            out["ICC_protocol_centred_diff_ci_low"], out["ICC_protocol_centred_diff_ci_high"] = _ci(
+                icc_protocol_centred_difference, levelled, strata, confidence, n_boot, seed)
             ages = np.array([_num(p.get("age_a")) for p in common])
             if np.isfinite(ages).all():
                 # first-session value against age; ages are resampled with the same subjects
@@ -406,6 +459,15 @@ def analyse(
                     rho_diff, (*arrays, ages), strata, confidence, n_boot, seed)
             out["primary"] = bool(primary) and all(
                 v is not None and labels.get(k) == v for k, v in primary.items())
+            out["icc_guard"] = icc
+            if better_arm and all(better_arm.get(k) is not None for k in ("icc_diff_margin", "rho_age_diff_margin")):
+                guard = ICC_KINDS[icc]
+                checks = (
+                    out["wSD2_diff_ci_high"] < 0,
+                    out[f"{guard}_ci_low"] >= -float(better_arm["icc_diff_margin"]),
+                    out.get("rho_age_diff_ci_low", -math.inf) >= -float(better_arm["rho_age_diff_margin"]),
+                )
+                out["verdict"] = "better" if all(checks) else "not shown better"
             contrasts.append(out)
     return {"metrics": metrics, "by_protocol": by_protocol, "contrasts": contrasts,
             "pairs": pair_rows, "dropped": dropped}
@@ -448,7 +510,8 @@ CONTRAST_COLUMNS = (
     "wSD2_diff", "wSD2_diff_ci_low", "wSD2_diff_ci_high",
     "wSD_ratio_centered", "wSD_ratio_centered_ci_low", "wSD_ratio_centered_ci_high",
     "ICC_diff", "ICC_diff_ci_low", "ICC_diff_ci_high",
-    "rho_age_diff", "rho_age_diff_ci_low", "rho_age_diff_ci_high", "confidence", "primary",
+    "ICC_protocol_centred_diff", "ICC_protocol_centred_diff_ci_low", "ICC_protocol_centred_diff_ci_high",
+    "rho_age_diff", "rho_age_diff_ci_low", "rho_age_diff_ci_high", "confidence", "primary", "icc_guard", "verdict",
 )
 BANNERS = {
     "synthetic": "SYNTHETIC DATA -- generated values with known noise per arm, not measurements.",
@@ -460,6 +523,7 @@ BANNERS = {
 def write_report(
     out_dir: Path, results: Mapping[str, List[Dict[str, Any]]], *, mode: str,
     exclusions: Sequence[Mapping[str, Any]] = (), notes: Sequence[str] = (),
+    low_kept: Sequence[Mapping[str, Any]] = (), low_kept_below: Optional[float] = None,
 ) -> Path:
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}")
@@ -469,13 +533,27 @@ def write_report(
     ts.write_table(out_dir / "contrasts.csv", results["contrasts"], CONTRAST_COLUMNS)
     ts.write_table(out_dir / "pairs.csv", results["pairs"], (*GROUP_KEYS, "subject", "years", "first", "second"))
     ts.write_table(out_dir / "dropped.csv", results["dropped"], (*GROUP_KEYS, "subject", "reason"))
+    ts.write_table(out_dir / "low_kept_fraction.csv", low_kept,
+                   ("subject", "session", "pipeline", "model", "region", "n_voxels", "n_used", "kept_fraction"))
     ts.write_table(out_dir / "exclusions.csv", exclusions, ("subject", "session", "rater", "model", "region", "rule", "detail"))
     short_metrics = (*GROUP_KEYS, "n", "median_years", "wSD_centered", "wSD_centered_ci_low",
                      "wSD_centered_ci_high", "max_pair_share", "mean_change_per_year", "ICC_2_1",
                      "ICC_protocol_centred", "rho_age")
     short_contrasts = ("pair_class", "arm", "model", "region", "parameter", "n", "wSD2_diff",
                        "wSD2_diff_ci_low", "wSD2_diff_ci_high", "wSD_ratio_centered", "ICC_diff",
-                       "ICC_diff_ci_low", "ICC_diff_ci_high", "rho_age_diff", "primary")
+                       "ICC_protocol_centred_diff", "ICC_protocol_centred_diff_ci_low",
+                       "ICC_protocol_centred_diff_ci_high", "rho_age_diff", "primary", "verdict")
+    counts: Dict[Tuple[str, str], int] = {}
+    for row in low_kept:
+        key = (str(row["pipeline"]), str(row["region"]))
+        counts[key] = counts.get(key, 0) + 1
+    low_kept_text = ([
+        f"## Regions summarised by few voxels ({len(low_kept)})", "",
+        f"Ktrans medians over fewer than {low_kept_below:.0%} of the region's voxels (the rest at the "
+        "Ktrans floor). Reported, not excluded; sessions in low_kept_fraction.csv.", "",
+        ts._markdown_table([{"arm": a, "region": r, "sessions": n} for (a, r), n in sorted(counts.items())],
+                           ("arm", "region", "sessions")),
+    ] if low_kept_below is not None else [])
     dominated = [m for m in results["metrics"] if m.get("max_pair_share", 0) > DOMINANT_PAIR_SHARE]
     warnings = [
         f"{m['pair_class']} {m['arm']} {m['model']} {m['region']} {m['parameter']}: one pair holds "
@@ -489,6 +567,7 @@ def write_report(
         *([f"## Dominated by one pair ({len(warnings)})", "",
            f"These results depend mostly on one pair (share > {DOMINANT_PAIR_SHARE:.0%}); check it before reading them.", "",
            *[f"- {w}" for w in warnings], ""] if warnings else []),
+        *low_kept_text,
         "## Arms against the reference", "",
         "wSD2_diff < 0: the arm adds less measurement variance than the reference (real change cancels).",
         "ICC_diff < 0 or rho_age_diff toward 0: the arm may be flattening real differences.", "",

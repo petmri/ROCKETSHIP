@@ -104,7 +104,11 @@ def cmd_analyse(args: argparse.Namespace) -> int:
     if args.mode == "held_out":
         ss.require_held_out(prereg)
     used: List[str] = []
+    notes_extra: List[str] = []
     pairs = ss.read_tsv(args.pairs)
+    if not ss.decision(prereg, "pairing.allow_cross_site_protocol_change", args.mode, used):
+        pairs, changed = ss.drop_protocol_changes(pairs)
+        notes_extra.append(f"cross_site pairs whose protocol changed are dropped: {len(changed)} in the pair table")
     if args.mode == "synthetic":
         rows = ss.synthetic_rows(pairs, {"reference": 0.6, "better": 0.3, "worse": 0.9}, seed=1)
         reference = "reference"
@@ -112,6 +116,14 @@ def cmd_analyse(args: argparse.Namespace) -> int:
     else:
         pairs = [p for p in pairs if p["split"] == args.mode]
         rows = ts.read_roi_table(args.tables / "roi_medians.csv")
+        floor = ss.decision(prereg, "regional_value.ktrans_floor", args.mode, used)
+        provenance_path = args.tables / "provenance.json"
+        collected = json.loads(provenance_path.read_text(encoding="utf-8")).get("ktrans_floor") if provenance_path.exists() else None
+        if floor is not None and collected != floor:
+            message = f"tables were collected with ktrans_floor {collected}, the pre-registration says {floor}"
+            if args.mode == "held_out":
+                raise SystemExit(message)
+            notes_extra.append("WARNING: " + message)
         qc = ts.read_table(args.tables / "session_qc.csv", numeric=("max_displacement_mm", "aif_fit_r2_adj"))
         reference = ss.decision(prereg, "reference_arm", args.mode, used) or args.reference_arm
         if not reference:
@@ -120,15 +132,23 @@ def cmd_analyse(args: argparse.Namespace) -> int:
                   for k in ("max_displacement_mm", "min_aif_fit_r2_adj", "min_qof_reliable_fraction")}
     rows, exclusions = ts.apply_exclusions(rows, qc, thresholds)
     confidence = float(ss.decision(prereg, "confidence", args.mode, used))
+    icc = ss.decision(prereg, "icc", args.mode, used)
+    better_arm = {k: ts._lookup(prereg, f"better_arm.{k}") for k in ("icc_diff_margin", "rho_age_diff_margin")}
     results = ss.analyse(
         rows, pairs, reference_arm=reference, confidence=confidence, n_boot=args.n_boot,
         seed=int(ts._lookup(prereg, "bootstrap.seed") or 0),
         primary_endpoint={**(ts._lookup(prereg, "primary_endpoint") or {})},
+        icc=icc, better_arm=better_arm,
     )
+    below = ts._lookup(prereg, "regional_value.report_kept_fraction_below")
+    analysed = {(p["subject"], s) for p in pairs for s in (p["session_a"], p["session_b"])}
+    low_kept = ss.low_kept_fraction([r for r in rows if (r["subject"], r["session"]) in analysed], float(below)) if below is not None else []
     notes = [f"mode: {args.mode}; reference arm: {reference}; {len(pairs)} pairs offered",
              f"ROCKETSHIP {version.build_identity().get('git_revision')}"]
+    notes += [f"ICC for the flattening guard: {icc}", *notes_extra]
     notes += [f"placeholder (undecided in the pre-registration): {u}" for u in used]
-    path = ss.write_report(args.out, results, mode=args.mode, exclusions=exclusions, notes=notes)
+    path = ss.write_report(args.out, results, mode=args.mode, exclusions=exclusions, notes=notes,
+                           low_kept=low_kept, low_kept_below=float(below) if below is not None else None)
     print(f"report: {path}")
     return 0
 

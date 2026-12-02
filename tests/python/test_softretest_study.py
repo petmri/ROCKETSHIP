@@ -171,6 +171,47 @@ def test_protocol_offset_inflates_pooled_icc_but_not_the_centred_or_per_protocol
     assert all(abs(r["ICC_2_1"]) < 0.25 for r in by_protocol.values())
 
 
+def test_cross_site_protocol_changes_are_dropped_without_touching_other_pairs():
+    pairs = [
+        {"pair_class": "same_protocol", "protocol_a": "A", "protocol_b": "A"},
+        {"pair_class": "cross_site", "protocol_a": "A", "protocol_b": "A"},
+        {"pair_class": "cross_site", "protocol_a": "B", "protocol_b": "A"},
+    ]
+    kept, dropped = ss.drop_protocol_changes(pairs)
+    assert kept == pairs[:2] and dropped == pairs[2:]
+
+
+def test_low_kept_fraction_lists_only_ktrans_regions_below_the_cutoff():
+    rows = [
+        {"subject": "s1", "session": "a", "pipeline": "x", "model": "patlak", "region": "WM",
+         "parameter": "Ktrans", "n_voxels": 100, "n_used": 10},
+        {"subject": "s1", "session": "a", "pipeline": "x", "model": "patlak", "region": "WM",
+         "parameter": "vp", "n_voxels": 100, "n_used": 10},
+        {"subject": "s1", "session": "a", "pipeline": "x", "model": "patlak", "region": "GM",
+         "parameter": "Ktrans", "n_voxels": 100, "n_used": 50},
+    ]
+    (low,) = ss.low_kept_fraction(rows, 0.2)
+    assert (low["region"], low["kept_fraction"]) == ("WM", 0.1)
+
+
+def test_verdict_uses_the_preregistered_icc_and_margins():
+    pairs = synthetic_pairs(300)
+    rows = ss.synthetic_rows(pairs, {"ref": 0.6, "new": 0.2}, change_sd=0.3, seed=2)
+    margins = {"icc_diff_margin": 0.05, "rho_age_diff_margin": 0.2}
+    for icc in ("pooled", "protocol_centred"):
+        results = ss.analyse(rows, pairs, reference_arm="ref", confidence=0.95, n_boot=200,
+                             icc=icc, better_arm=margins)
+        (contrast,) = results["contrasts"]
+        assert contrast["icc_guard"] == icc and contrast["verdict"] == "better"
+        assert contrast["ICC_protocol_centred_diff_ci_low"] <= contrast["ICC_protocol_centred_diff"]
+    rows = ss.synthetic_rows(pairs, {"ref": 0.6, "new": 0.6}, seed=2)
+    (contrast,) = ss.analyse(rows, pairs, reference_arm="ref", confidence=0.95, n_boot=200,
+                             icc="protocol_centred", better_arm=margins)["contrasts"]
+    assert contrast["verdict"] == "not shown better"
+    with pytest.raises(ValueError):
+        ss.analyse(rows, pairs, reference_arm="ref", confidence=0.95, n_boot=10, icc="median")
+
+
 def test_protocol_levels_pool_rare_protocols():
     assert ss.protocol_levels(["A"] * 5 + ["B"] * 2) == ["A"] * 5 + ["pooled"] * 2
 
