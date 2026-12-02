@@ -23,7 +23,7 @@
     "lies below 0 and the lower limits of its ICC difference (the 'icc' kind) and rho_age",
     "difference are not below minus these margins."
   ],
-  "signed_off": {"by": null, "date": null},
+  "signed_off": {"by": "Samuel Barnes", "date": "2026-12-01"},
   "reference_arm": "autoaif-top20",
   "primary_endpoint": {"model": "patlak", "region": "GM", "parameter": "Ktrans", "pair_class": "same_protocol"},
   "regional_value": {"ktrans_floor": 1e-05, "report_kept_fraction_below": 0.2},
