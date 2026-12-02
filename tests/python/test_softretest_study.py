@@ -152,6 +152,29 @@ def test_analyse_compares_arms_only_on_shared_subjects():
     assert any(d["subject"] == missing["subject"] and d["arm"] == "new" for d in results["dropped"])
 
 
+def test_protocol_offset_inflates_pooled_icc_but_not_the_centred_or_per_protocol_icc():
+    pairs = synthetic_pairs(200)
+    rng = np.random.default_rng(4)
+    rows = []
+    for p in pairs:  # pure measurement noise within a protocol; P2 sits 5 units higher
+        level = 10.0 + (5.0 if p["protocol_a"] == "P2" else 0.0)
+        for session in (p["session_a"], p["session_b"]):
+            rows.append({"subject": p["subject"], "session": session, "pipeline": "ref", "model": "patlak",
+                         "region": "WM", "parameter": "Ktrans", "value": level + rng.standard_normal()})
+    results = ss.analyse(rows, pairs, reference_arm="ref", confidence=0.95, n_boot=200)
+    (metric,) = results["metrics"]
+    assert metric["ICC_2_1"] > 0.8
+    assert abs(metric["ICC_protocol_centred"]) < 0.15
+    assert metric["ICC_protocol_centred_ci_low"] < 0 < metric["ICC_protocol_centred_ci_high"]
+    by_protocol = {r["protocol_a"]: r for r in results["by_protocol"]}
+    assert set(by_protocol) == {"P1", "P2"} and by_protocol["P2"]["mean"] - by_protocol["P1"]["mean"] > 4
+    assert all(abs(r["ICC_2_1"]) < 0.25 for r in by_protocol.values())
+
+
+def test_protocol_levels_pool_rare_protocols():
+    assert ss.protocol_levels(["A"] * 5 + ["B"] * 2) == ["A"] * 5 + ["pooled"] * 2
+
+
 def test_bootstrap_strata_pool_small_protocols():
     pairs = [{"protocol_a": "A"}] * 6 + [{"protocol_a": "B"}] * 3 + [{"protocol_a": "C"}] * 2
     assert ss.bootstrap_strata(pairs) == ["A"] * 6 + ["pooled"] * 5

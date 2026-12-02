@@ -128,6 +128,40 @@ def test_collect_session_takes_the_median_inside_region_and_fit_roi(tmp_path):
 
 
 @pytest.mark.unit
+def test_collect_session_ktrans_floor_drops_the_same_voxels_for_every_parameter(tmp_path):
+    fit, dceprep = make_fitted_session(tmp_path)
+    prefix = "sub-QINGBMTR900_ses-01"
+    ktrans = np.asarray(nib.load(fit / f"{prefix}_patlak_fit_Ktrans.nii.gz").get_fdata())
+    vp = np.full(ktrans.shape, 0.01)
+    floored = (slice(0, 5), slice(0, 8), slice(1, 4))  # 120 of the 150 WM voxels in the ROI
+    ktrans[floored] = 1e-6  # pinned at the fit's floor
+    vp[floored] = 0.5  # what the pinned voxels' vp would pull the median to
+    save(fit / f"{prefix}_patlak_fit_Ktrans.nii.gz", ktrans)
+    save(fit / f"{prefix}_patlak_fit_vp.nii.gz", vp)
+    models = {"patlak": ("Ktrans", "vp")}
+
+    rows, _, problems = study.collect_session(fit, dceprep, pipeline="p", rater="r", model_parameters=models)
+    every = {(r["region"], r["parameter"]): r for r in rows}
+    rows, _, problems = study.collect_session(
+        fit, dceprep, pipeline="p", rater="r", model_parameters=models, ktrans_floor=study.DCEPREP_KTRANS_FLOOR)
+    kept = {(r["region"], r["parameter"]): r for r in rows}
+
+    assert problems == []
+    assert every[("WM", "Ktrans")]["value"] == pytest.approx(1e-6)
+    assert every[("WM", "vp")]["value"] == pytest.approx(0.5)
+    assert kept[("WM", "Ktrans")]["value"] == pytest.approx(0.002)
+    assert kept[("WM", "vp")]["value"] == pytest.approx(0.01)
+    assert kept[("WM", "Ktrans")]["n_used"] == kept[("WM", "vp")]["n_used"] == 150 - 120
+    assert kept[("WM", "Ktrans")]["n_voxels"] == 150
+    assert kept[("GM", "vp")]["n_used"] == every[("GM", "vp")]["n_used"]
+
+    next(fit.glob("*_patlak_fit_Ktrans.nii.gz")).unlink()
+    rows, _, problems = study.collect_session(
+        fit, dceprep, pipeline="p", rater="r", model_parameters=models, ktrans_floor=1e-5)
+    assert rows == [] and any("Ktrans floor" in p for p in problems)
+
+
+@pytest.mark.unit
 def test_collect_session_reports_missing_maps_and_grid_mismatches(tmp_path):
     fit, dceprep = make_fitted_session(tmp_path)
     next(fit.glob("*_patlak_fit_vp.nii.gz")).unlink()

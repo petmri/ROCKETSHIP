@@ -254,6 +254,31 @@ def max_pair_share(a: np.ndarray, b: np.ndarray) -> float:
     return float(sq.max() / total) if total > 0 else float("nan")
 
 
+def protocol_levels(protocols: Sequence[str], min_size: int = MIN_STRATUM_PAIRS) -> List[str]:
+    """Protocol per session, with protocols seen in fewer than ``min_size`` sessions pooled."""
+    counts: Dict[str, int] = {}
+    for label in protocols:
+        counts[label] = counts.get(label, 0) + 1
+    return [label if counts[label] >= min_size else "pooled" for label in protocols]
+
+
+def icc_protocol_centred(a: np.ndarray, b: np.ndarray, levels_a: np.ndarray, levels_b: np.ndarray) -> float:
+    """ICC(2,1) after removing each protocol's mean from the sessions acquired with it.
+
+    Protocols differ in level (vendor, field strength), so a pooled ICC counts that offset as
+    between-subject spread. Centring each session on its own protocol's mean (over both
+    sessions of every pair) leaves only within-protocol differences between subjects.
+    Levels are numeric codes so the bootstrap can resample them with the values.
+    """
+    a, b = np.asarray(a, float).copy(), np.asarray(b, float).copy()
+    la, lb = np.asarray(levels_a), np.asarray(levels_b)
+    for level in np.unique(np.concatenate([la, lb])):
+        centre = np.concatenate([a[la == level], b[lb == level]]).mean()
+        a[la == level] -= centre
+        b[lb == level] -= centre
+    return rp.icc_2_1(a, b)
+
+
 def _ci(statistic: Callable[..., float], arrays: Sequence[np.ndarray], strata: Sequence[str], confidence: float, n_boot: int, seed: int):
     return rp.bootstrap_ci(statistic, *arrays, n_boot=n_boot, confidence=confidence, seed=seed, strata=strata)
 
@@ -280,6 +305,7 @@ def analyse(
         by_class.setdefault(str(pair["pair_class"]), []).append(pair)
 
     metrics: List[Dict[str, Any]] = []
+    by_protocol: List[Dict[str, Any]] = []
     contrasts: List[Dict[str, Any]] = []
     pair_rows: List[Dict[str, Any]] = []
     dropped: List[Dict[str, Any]] = []
@@ -316,7 +342,26 @@ def analyse(
             for name, statistic in (("wSD_centered", rp.within_subject_sd_centered), ("ICC_2_1", rp.icc_2_1)):
                 low, high = _ci(statistic, (a, b), strata, confidence, n_boot, seed)
                 row[f"{name}_ci_low"], row[f"{name}_ci_high"] = low, high
+            levels = protocol_levels([str(p["protocol_a"]) for p in kept] + [str(p["protocol_b"]) for p in kept])
+            codes = {label: float(i) for i, label in enumerate(sorted(set(levels)))}
+            level_a = np.array([codes[x] for x in levels[:len(kept)]])
+            level_b = np.array([codes[x] for x in levels[len(kept):]])
+            row["ICC_protocol_centred"] = icc_protocol_centred(a, b, level_a, level_b)
+            row["ICC_protocol_centred_ci_low"], row["ICC_protocol_centred_ci_high"] = _ci(
+                icc_protocol_centred, (a, b, level_a, level_b), strata, confidence, n_boot, seed)
             metrics.append(row)
+            first = np.array([str(p["protocol_a"]) for p in kept])
+            for protocol in sorted(set(first.tolist())):
+                sel = first == protocol
+                if sel.sum() < MIN_STRATUM_PAIRS:
+                    continue
+                low, high = _ci(rp.icc_2_1, (a[sel], b[sel]), None, confidence, n_boot, seed)
+                by_protocol.append({
+                    **labels, "protocol_a": protocol, "n": int(sel.sum()),
+                    "mean": float(np.concatenate([a[sel], b[sel]]).mean()),
+                    "wSD_centered": rp.within_subject_sd_centered(a[sel], b[sel]),
+                    "ICC_2_1": rp.icc_2_1(a[sel], b[sel]), "ICC_2_1_ci_low": low, "ICC_2_1_ci_high": high,
+                })
             pair_rows += [{**labels, "subject": p["subject"], "years": p["years"], "first": x, "second": y}
                           for p, x, y in zip(kept, a, b)]
 
@@ -362,7 +407,8 @@ def analyse(
             out["primary"] = bool(primary) and all(
                 v is not None and labels.get(k) == v for k, v in primary.items())
             contrasts.append(out)
-    return {"metrics": metrics, "contrasts": contrasts, "pairs": pair_rows, "dropped": dropped}
+    return {"metrics": metrics, "by_protocol": by_protocol, "contrasts": contrasts,
+            "pairs": pair_rows, "dropped": dropped}
 
 
 def synthetic_rows(
@@ -391,7 +437,11 @@ def synthetic_rows(
 METRIC_COLUMNS = (
     *GROUP_KEYS, "n", "median_years", "mean", "wSD", "wSD_centered", "wSD_centered_ci_low",
     "wSD_centered_ci_high", "max_pair_share", "mean_change_per_year", "wCV_log", "ICC_2_1", "ICC_2_1_ci_low",
-    "ICC_2_1_ci_high", "rho_age", "BA_bias", "BA_loa_low", "BA_loa_high", "BA_spread_vs_mean_p",
+    "ICC_2_1_ci_high", "ICC_protocol_centred", "ICC_protocol_centred_ci_low", "ICC_protocol_centred_ci_high",
+    "rho_age", "BA_bias", "BA_loa_low", "BA_loa_high", "BA_spread_vs_mean_p",
+)
+BY_PROTOCOL_COLUMNS = (
+    *GROUP_KEYS, "protocol_a", "n", "mean", "wSD_centered", "ICC_2_1", "ICC_2_1_ci_low", "ICC_2_1_ci_high",
 )
 CONTRAST_COLUMNS = (
     "pair_class", "arm", "reference_arm", "model", "region", "parameter", "n",
@@ -415,12 +465,14 @@ def write_report(
         raise ValueError(f"mode must be one of {MODES}")
     out_dir.mkdir(parents=True, exist_ok=True)
     ts.write_table(out_dir / "metrics.csv", results["metrics"], METRIC_COLUMNS)
+    ts.write_table(out_dir / "by_protocol.csv", results.get("by_protocol", []), BY_PROTOCOL_COLUMNS)
     ts.write_table(out_dir / "contrasts.csv", results["contrasts"], CONTRAST_COLUMNS)
     ts.write_table(out_dir / "pairs.csv", results["pairs"], (*GROUP_KEYS, "subject", "years", "first", "second"))
     ts.write_table(out_dir / "dropped.csv", results["dropped"], (*GROUP_KEYS, "subject", "reason"))
     ts.write_table(out_dir / "exclusions.csv", exclusions, ("subject", "session", "rater", "model", "region", "rule", "detail"))
     short_metrics = (*GROUP_KEYS, "n", "median_years", "wSD_centered", "wSD_centered_ci_low",
-                     "wSD_centered_ci_high", "max_pair_share", "mean_change_per_year", "ICC_2_1", "rho_age")
+                     "wSD_centered_ci_high", "max_pair_share", "mean_change_per_year", "ICC_2_1",
+                     "ICC_protocol_centred", "rho_age")
     short_contrasts = ("pair_class", "arm", "model", "region", "parameter", "n", "wSD2_diff",
                        "wSD2_diff_ci_low", "wSD2_diff_ci_high", "wSD_ratio_centered", "ICC_diff",
                        "ICC_diff_ci_low", "ICC_diff_ci_high", "rho_age_diff", "primary")
@@ -441,7 +493,15 @@ def write_report(
         "wSD2_diff < 0: the arm adds less measurement variance than the reference (real change cancels).",
         "ICC_diff < 0 or rho_age_diff toward 0: the arm may be flattening real differences.", "",
         ts._markdown_table(results["contrasts"], short_contrasts),
-        "## Repeatability by arm", "", ts._markdown_table(results["metrics"], short_metrics),
+        "## Repeatability by arm", "",
+        "ICC_protocol_centred: ICC(2,1) after each session is centred on its protocol's mean, so a "
+        "difference in level between protocols does not count as between-subject spread.", "",
+        ts._markdown_table(results["metrics"], short_metrics),
+        "## Repeatability within each first-session protocol", "",
+        f"Protocols with at least {MIN_STRATUM_PAIRS} pairs; unstratified bootstrap within the protocol.", "",
+        ts._markdown_table(results.get("by_protocol", []),
+                           (*GROUP_KEYS, "protocol_a", "n", "mean", "wSD_centered", "ICC_2_1",
+                            "ICC_2_1_ci_low", "ICC_2_1_ci_high")),
         f"## Exclusions ({len(exclusions)})", "",
         ts._markdown_table(exclusions, ("subject", "session", "rule", "detail")),
         f"Pairs left out: {len(results['dropped'])} (dropped.csv). Full tables: metrics.csv, contrasts.csv.", "",

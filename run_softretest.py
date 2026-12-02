@@ -5,7 +5,8 @@
     run_softretest.py pairs --sessions-table soft/session_table.tsv --prereg <prereg.json> \\
         --eligible <case_lists.json>:analyzable --out soft/pairs.tsv
 
-    # 2. one tidy table of ROI medians; repeat --arm name=<fits root>=<arm inputs root>
+    # 2. one tidy table of ROI medians; repeat --arm name=<fits root>=<arm inputs root>.
+    #    Medians use DCEPrep's rule: voxels with Ktrans above 1e-5 /min (--ktrans-floor none: all)
     run_softretest.py collect --out soft/tables \\
         --arm autoaif-top20=fits/autoaif-top20=inputs/autoaif-top20
 
@@ -73,6 +74,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
         r, q, p = ts.collect_arm(
             Path(fit_root), Path(inputs_root), pipeline=name, rater="auto",
             regions=SOFT_REGIONS, fit_roi=SOFT_FIT_ROI, model_parameters={"patlak": ("Ktrans", "vp")},
+            ktrans_floor=args.ktrans_floor,
         )
         rows += r
         qc += q
@@ -85,8 +87,16 @@ def cmd_collect(args: argparse.Namespace) -> int:
     (args.out / "provenance.json").write_text(json.dumps({
         "written": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "rocketship": version.build_identity(), "arms": args.arm,
+        "value_rule": ("median of all finite region voxels" if args.ktrans_floor is None else
+                       f"median of region voxels with Ktrans > {args.ktrans_floor:g} (DCEPrep rule); "
+                       "vp over the same voxels"),
+        "ktrans_floor": args.ktrans_floor,
     }, indent=2) + "\n", encoding="utf-8")
     return 0
+
+
+def ktrans_floor(text: str) -> Optional[float]:
+    return None if text.lower() in ("none", "off") else float(text)
 
 
 def cmd_analyse(args: argparse.Namespace) -> int:
@@ -165,6 +175,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     c = sub.add_parser("collect", help="ROI medians of every arm into one table.")
     c.add_argument("--arm", action="append", required=True, help="name=<fits root>=<arm inputs root>; repeatable.")
     c.add_argument("--out", type=Path, required=True)
+    c.add_argument("--ktrans-floor", type=ktrans_floor, default=ts.DCEPREP_KTRANS_FLOOR,
+                   help="Use only voxels with Ktrans above this (/min), for Ktrans and vp alike; "
+                        "'none' for every finite voxel. Default: DCEPrep's rule (%(default)g).")
     c.set_defaults(func=cmd_collect)
 
     a = sub.add_parser("analyse", help="Repeatability per arm and contrasts with the reference arm.")

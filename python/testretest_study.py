@@ -31,7 +31,7 @@ import repeatability as rp
 
 TABLE_COLUMNS = (
     "subject", "session", "cohort", "pipeline", "rater", "model", "region", "parameter",
-    "value", "n_voxels", "n_finite", "qof_reliable_fraction",
+    "value", "n_voxels", "n_finite", "n_used", "qof_reliable_fraction",
 )
 SESSION_QC_COLUMNS = (
     "subject", "session", "cohort", "pipeline", "rater", "max_displacement_mm", "aif_fit_r2_adj",
@@ -47,6 +47,10 @@ DEFAULT_REGIONS = {
 }
 DEFAULT_FIT_ROI = "anat/*_space-DCEref_label-brain_mask.nii*"
 MODEL_PARAMETERS = {"patlak": ("Ktrans", "vp"), "ex_tofts": ("Ktrans", "ve", "vp")}
+# DCEPrep's regional rule (utils/constants.py KTRANS_MIN_THRESHOLD, used by
+# scripts/case_report.py and scripts/population_report.py): voxels whose Ktrans is at the fit's
+# floor are left out, and every parameter of the model is summarised over the voxels kept.
+DCEPREP_KTRANS_FLOOR = 1e-5
 
 # Stand-ins for decisions the pre-registration has not made yet. Used only in the synthetic
 # and shuffled modes, and named in the report whenever they are.
@@ -133,7 +137,7 @@ def read_table(path: Path, numeric: Sequence[str] = ()) -> List[Dict[str, Any]]:
 
 
 def read_roi_table(path: Path) -> List[Dict[str, Any]]:
-    return read_table(path, numeric=("value", "n_voxels", "n_finite", "qof_reliable_fraction"))
+    return read_table(path, numeric=("value", "n_voxels", "n_finite", "n_used", "qof_reliable_fraction"))
 
 
 def file_sha256(path: Path) -> str:
@@ -197,13 +201,17 @@ def collect_session(
     fit_roi: str = DEFAULT_FIT_ROI,
     model_parameters: Mapping[str, Sequence[str]] = MODEL_PARAMETERS,
     region_roots: Sequence[Path] = (),
+    ktrans_floor: Optional[float] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any], List[str]]:
     """ROI medians of one fitted session.
 
     Parameter maps are read from ``fit_dir`` (``*_<model>_fit_<parameter>.nii*``, the name
     both pipelines write) and region masks from the DCEPrep session, both in DCE space. A
     region is the mask intersected with the fit ROI; its value is the median of the finite
-    voxels. Returns (table rows, session QC row, problems).
+    voxels. With ``ktrans_floor`` (DCEPrep's rule: ``DCEPREP_KTRANS_FLOOR``) only voxels whose
+    Ktrans is finite and above the floor are used, for every parameter of the model; a model
+    without a Ktrans map is then reported and skipped. ``n_used`` counts the voxels each
+    median is over. Returns (table rows, session QC row, problems).
 
     A region is a glob, or ``{"mask": glob, "minus": glob}`` for a mask with another
     removed (white matter outside the tumour ROI). Masks are looked for in the DCEPrep
@@ -241,6 +249,14 @@ def collect_session(
     for model, parameters in model_parameters.items():
         reliable_path = _one(fit_dir, f"*_{model}_fit_qof_reliable.nii*")
         reliable = _load(reliable_path) > 0 if reliable_path else None
+        above_floor: Optional[np.ndarray] = None
+        if ktrans_floor is not None:
+            ktrans_path = _one(fit_dir, f"*_{model}_fit_Ktrans.nii*")
+            if ktrans_path is None:
+                problems.append(f"{subject} {session}: no {model} Ktrans map in {fit_dir} for the Ktrans floor")
+                continue
+            ktrans = _load(ktrans_path)
+            above_floor = np.isfinite(ktrans) & (ktrans > ktrans_floor)
         for parameter in parameters:
             map_path = _one(fit_dir, f"*_{model}_fit_{parameter}.nii*")
             if map_path is None:
@@ -251,15 +267,19 @@ def collect_session(
                 if values.shape != mask.shape:
                     problems.append(f"{subject} {session}: {model} {parameter} map grid differs from the {region} mask")
                     continue
+                if above_floor is not None and above_floor.shape != mask.shape:
+                    problems.append(f"{subject} {session}: {model} Ktrans map grid differs from the {region} mask")
+                    continue
                 inside = values[mask]
                 finite = inside[np.isfinite(inside)]
+                used = finite if above_floor is None else values[mask & above_floor & np.isfinite(values)]
                 fraction = float("nan")
                 if reliable is not None and reliable.shape == mask.shape and mask.any():
                     fraction = float(reliable[mask].mean())
                 rows.append({
                     **base, "model": model, "region": region, "parameter": parameter,
-                    "value": float(np.median(finite)) if finite.size else float("nan"),
-                    "n_voxels": int(mask.sum()), "n_finite": int(finite.size),
+                    "value": float(np.median(used)) if used.size else float("nan"),
+                    "n_voxels": int(mask.sum()), "n_finite": int(finite.size), "n_used": int(used.size),
                     "qof_reliable_fraction": fraction,
                 })
     qc = {**base, "max_displacement_mm": _max_displacement_mm(dceprep_session), "aif_fit_r2_adj": _aif_fit_r2_adj(fit_dir)}

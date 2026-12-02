@@ -48,6 +48,17 @@ treatment) + acquisition change (site, scanner software, protocol, contrast agen
    first-session protocol. `analyse --mode development` reads only development pairs and is
    for choosing arms. `--mode held_out` is refused until `prereg.json` is complete and
    signed off.
+6. **Regional values follow DCEPrep's rule.** A region (GM or WM label ∩ brain mask) is
+   summarised by the median over its voxels whose Ktrans is above 1e-5 /min
+   (`KTRANS_MIN_THRESHOLD` in DCEPrep `utils/constants.py`, used by `case_report.py` and
+   `population_report.py`); vp is the median over the same voxels. Voxels pinned at the
+   fit's floor otherwise set the median: with every voxel, WM Ktrans sat at the floor in a
+   third of sessions. `collect --ktrans-floor none` gives the all-voxel median. `n_used` in
+   `roi_medians.csv` counts the voxels each median is over.
+7. **Protocol level is not between-subject spread.** GE10 and SIE16 differ in mean Ktrans and
+   vp, so a pooled ICC counts the vendor offset as reliable subject differences. Each metric
+   also reports `ICC_protocol_centred` (every session centred on its protocol's mean) and
+   `by_protocol.csv` gives ICC(2,1) within each first-session protocol.
 
 Intervals are percentile bootstraps over subjects, stratified by first-session protocol;
 strata with fewer than 5 pairs are pooled, because a stratum of one pair is drawn in every
@@ -133,10 +144,11 @@ python run_softretest.py analyse --mode development --tables $SOFT/soft/tables \
 
 ## Decisions for `prereg.json` (before held_out)
 - Reference arm and primary endpoint. Proposal was `autoaif-top20`; Patlak WM Ktrans,
-  `same_protocol`. The development run argues against WM Ktrans: its ROI median sits at
-  or below 1e-6 (the fit's floor) in 43–49 of 129 sessions, depending on the arm, so it is
-  censored and its ICC is near 0.15 in every arm. Alternatives: GM Ktrans (15–21 sessions
-  at the floor), a Ktrans summary that handles the floor, or vp.
+  `same_protocol`. With the all-voxel median, WM Ktrans sat at or below 1e-6 (the fit's
+  floor) in 43–49 of 129 sessions and had ICC near 0.15 in every arm. DCEPrep's floor rule
+  (method point 6) removes the floor values; whether WM Ktrans is then a usable endpoint is
+  in the r3 development report. Also decide whether the primary ICC is pooled or
+  protocol-centred.
 - Cross-site pairs that change protocol. 5 of the 27 development cross-site pairs also
   change protocol (4 SIE10→SIE16, 1 GE16→SIE16), and the GE16 pair alone holds 57–84% of the
   WM Ktrans variance. Proposal: limit `cross_site` to same-protocol pairs, or report
