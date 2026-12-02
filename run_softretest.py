@@ -153,6 +153,18 @@ def cmd_analyse(args: argparse.Namespace) -> int:
         if not (args.sessions_table and args.participants):
             raise SystemExit("--harmonise combat needs --sessions-table and --participants (for site, age and sex)")
         covariates = ss.session_covariates(ss.read_tsv(args.sessions_table), ss.read_tsv(args.participants))
+        if args.outlier_refit:
+            if args.outlier_z is None:
+                raise SystemExit("--outlier-refit needs --outlier-z")
+            # A failed fit can sit hundreds of times above the rest; inside the ComBat fit it
+            # distorts its site's location and scale. Flag outliers on a first fit, then fit
+            # again without those session values (the session's other region goes with it).
+            first, _, _ = ss.combat_harmonise(rows, covariates, batch=args.combat_batch)
+            _, flagged = ss.remove_outliers(first, args.outlier_z)
+            drop = {(o["subject"], o["session"], o["pipeline"], o["model"], o["parameter"]) for o in flagged}
+            rows = [r for r in rows if (r["subject"], r["session"], r["pipeline"], r["model"], r["parameter"]) not in drop]
+            notes_extra.append(f"outlier refit: {len(flagged)} values flagged on a first ComBat fit; ComBat refitted without "
+                               f"{len(drop)} session-parameter sets")
         rows, combat_dropped, estimates = ss.combat_harmonise(rows, covariates, batch=args.combat_batch)
         extra_tables["combat_dropped.csv"] = (combat_dropped, ("subject", "session", "pipeline", "model", "parameter", "reason"))
         extra_tables["combat_estimates.csv"] = (estimates, ("pipeline", "model", "parameter", "region", "batch",
@@ -260,6 +272,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     x.add_argument("--sessions-table", type=Path, help="soft/session_table.tsv (site, protocol, age).")
     x.add_argument("--participants", type=Path, help="BIDS participants.tsv (sex).")
     x.add_argument("--outlier-z", type=float, help="Drop session values with |z| at or above this (the lab uses 3).")
+    x.add_argument("--outlier-refit", action="store_true",
+                   help="With --harmonise combat: flag outliers on a first ComBat fit, refit without them, then filter.")
     x.add_argument("--icc", choices=sorted(ss.ICC_KINDS), help="ICC kind for the contrasts' guard.")
     a.set_defaults(func=cmd_analyse)
 
