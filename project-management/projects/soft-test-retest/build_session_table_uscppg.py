@@ -11,6 +11,12 @@ printed.
         --bids /media/network_mriphysics/USC-PPG/bids_ppg \\
         --inventory <BIDS>/derivatives/autoaif-population/inventory/session_inventory.tsv \\
         --out <BIDS>/derivatives/rocketship-softretest/soft/session_table.tsv
+
+``--site-alias OLD=NEW`` (repeatable) renames a site before pairing. USCINI and USCSTEVENS
+are two DICOM institution names for the same Siemens Prisma scanners and DCE protocol
+(checked 2026-12-03 from the sidecars' DeviceSerialNumber), so they are merged with
+``--site-alias USCINI=USC --site-alias USCSTEVENS=USC``; pairs between them then count as
+same_protocol. Protocol changes (SIE10 to SIE16, GE to Siemens) still split pairs.
 """
 
 from __future__ import annotations
@@ -40,7 +46,10 @@ def main() -> int:
     parser.add_argument("--bids", type=Path, default=Path(os.environ.get("AUTOAIF_BIDS", "/media/network_mriphysics/USC-PPG/bids_ppg")))
     parser.add_argument("--inventory", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--site-alias", action="append", default=[], metavar="OLD=NEW",
+                        help="Rename a site (repeatable), e.g. two names for the same scanners.")
     args = parser.parse_args()
+    alias = dict(item.split("=", 1) for item in args.site_alias)
 
     inventory = {}
     with open(args.inventory, newline="", encoding="utf-8") as handle:
@@ -71,7 +80,7 @@ def main() -> int:
             rows.append({
                 "subject": subject, "session": s["session_id"],
                 "days": round((times[s["session_id"]] - first).total_seconds() / 86400.0, 2),
-                "site": inv["site"], "protocol": inv["protocol"], "age": s.get("age", "n/a"),
+                "site": alias.get(inv["site"], inv["site"]), "protocol": inv["protocol"], "age": s.get("age", "n/a"),
                 "relaxivity": inv["relaxivity"],
             })
             counts["rows"] += 1

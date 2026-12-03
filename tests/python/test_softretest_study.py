@@ -279,8 +279,7 @@ def test_icc_breakdown_by_site_and_pooled_regions():
     assert by[("S1", "GM")]["ICC"] > 0.7 and by[("S2", "GM")]["ICC"] < 0.5
     pooled = by[("all", "GM+WM")]
     assert pooled["n_pairs"] == 60 and pooled["n_points"] == 120
-    assert pooled["ICC"] > 0.95  # the 5-unit GM-WM level difference looks like subject spread
-    assert pooled["ICC_region_centred"] < pooled["ICC"]
+    assert pooled["ICC"] > by[("all", "GM")]["ICC"]  # the GM-WM difference widens the spread
     assert pooled["ICC_ci_low"] <= pooled["ICC"] <= pooled["ICC_ci_high"]
 
 

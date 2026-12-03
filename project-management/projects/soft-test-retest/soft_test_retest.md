@@ -225,7 +225,13 @@ With these rules on development pairs (a code check, not a logged result) no arm
   Ktrans variance between visits; GM Ktrans ICC is 0.12 with the production mask and
   0.20–0.27 with the steady_state masks (differences include 0). square_fitness masks add GM
   vp variance.
-- 2026-12-02: `icc_breakdown.csv` (ICC by site; GM and WM pooled as separate rows, with a
-  region-centred version) added at eaefda8; main pooled variant rerun as
+- 2026-12-02: `icc_breakdown.csv` (ICC by site; GM and WM pooled as separate rows) added at
+  eaefda8 (its region-centred columns were later removed); main pooled variant rerun as
   `combat_z3_refit_v2` (experiment 37). Ktrans does not repeat at the GE10 site (BANNER, 37
   of 79 pairs) with any AIF; it reaches ICC 0.27–0.43 at USCINI (SIE16). vp is the reverse.
+- 2026-12-03: USCINI and USCSTEVENS are two DICOM institution names for the same Siemens
+  Prisma scanners and DCE protocol (sidecar DeviceSerialNumber), so they are merged as `USC`
+  (`build_session_table_uscppg.py --site-alias`): `soft/session_table_merged.tsv`,
+  `soft/pairs_merged.tsv`. Siemens same_protocol pairs go from 53 to 80; SIE10→SIE16 and
+  GE→Siemens changes stay excluded. `icc_breakdown` no longer reports a region-centred ICC: the
+  GM–WM difference is physiological.
