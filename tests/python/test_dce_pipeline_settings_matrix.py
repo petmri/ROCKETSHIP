@@ -360,3 +360,32 @@ def test_script_level_timevectyn_controls_timevectpath(tiny_root: Path) -> None:
         stage_a_disabled = _run_stage_a_real(config_disabled)
         stage_b_disabled = _run_stage_b_real(config_disabled, stage_a_disabled)
         assert not np.allclose(stage_b_disabled["arrays"]["timer"], custom_timer)
+
+
+@pytest.mark.integration
+def test_aif_scale_multiplies_the_plasma_aif_and_the_tail_level_is_recorded_before_it(tiny_root: Path) -> None:
+    """`aif_scale` rescales Cp_use only; `cp_tail_mean_mM` is the unscaled late-tail level."""
+    with tempfile.TemporaryDirectory() as tmp:
+        config = _make_config(tiny_root, Path(tmp) / "plain")
+        stage_a = _run_stage_a_real(config)
+        plain = _run_stage_b_real(config, stage_a)
+        config_scaled = _make_config(tiny_root, Path(tmp) / "scaled", {"aif_scale": 0.5, "aif_tail_window_min": 1.0})
+        scaled = _run_stage_b_real(config_scaled, _run_stage_a_real(config_scaled))
+
+        assert plain["aif_scale"] == 1.0 and scaled["aif_scale"] == 0.5
+        np.testing.assert_allclose(scaled["arrays"]["Cp_use"], 0.5 * plain["arrays"]["Cp_use"], rtol=1e-12)
+        np.testing.assert_allclose(scaled["arrays"]["CpROI"], plain["arrays"]["CpROI"], rtol=1e-12)
+        timer = np.asarray(plain["arrays"]["timer"], dtype=np.float64)
+        tail = timer >= timer[-1] - 1.0
+        assert scaled["cp_tail_mean_mM"] == pytest.approx(float(np.mean(plain["arrays"]["Cp_use"][tail])))
+        assert plain["aif_tail_window_min"] == 5.0
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("bad_value", [0.0, -1.0, float("nan")])
+def test_aif_scale_must_be_a_positive_number(tiny_root: Path, bad_value: float) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        config = _make_config(tiny_root, Path(tmp) / "bad", {"aif_scale": bad_value})
+        stage_a = _run_stage_a_real(config)
+        with pytest.raises(ValueError, match="aif_scale"):
+            _run_stage_b_real(config, stage_a)

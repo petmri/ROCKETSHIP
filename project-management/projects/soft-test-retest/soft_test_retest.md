@@ -83,7 +83,10 @@ preprocessing (`dceprep-multihance_fix`) and differ only in the AIF mask, and op
 baseline end: `run_softretest_derive_arm.py` links the base files and writes the arm's mask
 and AIF T1 map. Fits read the motion-corrected, **unmasked** series `desc-hmc_DCE`, so an
 AIF anywhere in the field of view has signal. The production fits used the brain-or-AIF-masked,
-z-normalized `desc-bfcz_DCE`, so none of these arms reproduces the production Ktrans maps.
+bias-corrected, z-normalized `desc-bfcz_DCE`. Both corrections are one multiplier per voxel, the
+same in every frame, and cancel in the per-voxel signal-to-R1 conversion: refitting from
+`desc-bfcz_DCE` gives the same regional Ktrans and vp (experiment 38). The one difference is the
+AIF SNR filter, which is skipped on the masked series (its corner noise box is zero).
 The reference is the same fit with the production AIF mask.
 
 Fit settings follow the production run where the Python pipeline has the same setting
@@ -105,6 +108,13 @@ AutoAIF runs from a separate checkout with its own uv environment
 (`~/Code/AutoAIF-steady_state/.venv`, TensorFlow 2.22). The RTX 5090 (compute 12.0) has no
 prebuilt TensorFlow kernels, so set `CUDA_CACHE_MAXSIZE=4294967296` to keep the JIT-compiled
 ones. About 29 s per session and method, 14 s of it prediction.
+
+**Blood-T1 arms** (2026-12-04) refit the `ss-square_fitness-baseline` inputs with a different
+blood T1, or AIF amplitude, per session: `run_softretest_blood_t1.py tables` (arms `sqfb-bt1-fixed`,
+`-roimedian`, `-shrink-phys`, `-shrink-data`, `-outlier`, `-sexhct`, `-subjmean`; definitions in its
+docstring) and `run_softretest_blood_t1.py scale` (`sqfb-bt1-ampnorm`, from the Stage-B
+`cp_tail_mean_mM` of a refit of the measured arm, `sqfb-bt1-measured`). The tables go to
+`run_testretest_fits.py --session-overrides`.
 
 Processing arms (preprocessing options, fit settings) use `run_testretest_fits.py` with
 another config, or `run_testretest_processing_variance.py`; preprocessing variants need their

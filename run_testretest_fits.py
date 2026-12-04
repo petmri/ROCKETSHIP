@@ -41,6 +41,7 @@ MANIFEST_COLUMNS = ("subject", "session", "status", "detail", "duration_sec", "g
 def build_session_config(
     template: Dict[str, Any], session_dir: Path, staged_session: Path, output_dir: Path,
     regions_roots: Sequence[Path] = (),
+    session_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """Resolve the template for one session. Returns (config, "") or (None, reason).
 
@@ -48,6 +49,9 @@ def build_session_config(
     of `regions_roots` (<root>/sub-*/ses-*) that has it, or else in the session, and they are
     passed in order. A regions root therefore overrides a mask of the same name in the session
     (e.g. a transferred tumor ROI over the rater's own).
+    `session_overrides` ("sub-X/ses-Y" -> stage_overrides) is applied last, over the template's
+    and the cohort's; with a table given, a session missing from it is skipped, not fitted
+    with the template values.
     The first is the fit ROI; with `fit_voxels` false every ROI's averaged curve is fitted
     (the `_rois.xls` outputs). The other inputs take one file in all.
     """
@@ -82,6 +86,10 @@ def build_session_config(
         return None, f"no cohort_overrides entry matches {subject}"
     if prefixes:
         overrides.update(template["cohort_overrides"][max(prefixes, key=len)])
+    if session_overrides is not None:
+        if f"{subject}/{session}" not in session_overrides:
+            return None, f"no session_overrides entry for {subject}/{session}"
+        overrides.update(session_overrides[f"{subject}/{session}"])
     overrides["rootname"] = f"{subject}_{session}"
     overrides["dce_metadata_path"] = str(sidecars[0])
 
@@ -133,6 +141,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--regions-root", action="append", default=[], type=Path,
         help="Another run to look for roi_files in (e.g. regions_SG for the tumor ROI); repeatable.",
     )
+    parser.add_argument(
+        "--session-overrides", type=Path,
+        help='JSON {"sub-X/ses-Y": {stage_override: value}} applied per session over the config.',
+    )
     args = parser.parse_args(argv)
 
     dceprep_run = args.dceprep_run.resolve()
@@ -146,6 +158,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     template = json.loads(args.config.read_text(encoding="utf-8"))
     template_sha = hashlib.sha256(args.config.read_bytes()).hexdigest()
+    session_overrides = None
+    if args.session_overrides:
+        session_overrides = json.loads(args.session_overrides.read_text(encoding="utf-8"))
+        bad = [k for k, v in session_overrides.items() if not isinstance(v, dict) or k.count("/") != 1]
+        if bad:
+            parser.error(f"--session-overrides: entries must be 'sub-X/ses-Y': {{...}}; bad: {bad[:3]}")
     output_root.mkdir(parents=True, exist_ok=True)
     manifest_path = output_root / "fit_manifest.tsv"
     done: Dict[Tuple[str, str], Dict[str, str]] = {}
@@ -172,7 +190,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         started = time.monotonic()
         config, reason = build_session_config(
             template, session_dir, args.staged_root.resolve() / key[0] / key[1], output_dir,
-            [r.resolve() for r in args.regions_root],
+            [r.resolve() for r in args.regions_root], session_overrides,
         )
         status, detail = ("skipped", reason) if config is None else fit_session(config, output_dir)
         done[key] = {
@@ -197,6 +215,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         "staged_root": str(args.staged_root.resolve()),
         "config_template": str(args.config.resolve()),
         "config_template_sha256": template_sha,
+        "session_overrides": str(args.session_overrides.resolve()) if args.session_overrides else None,
+        "session_overrides_sha256": (
+            hashlib.sha256(args.session_overrides.read_bytes()).hexdigest() if args.session_overrides else None
+        ),
         "command": [Path(sys.argv[0]).name, *(argv if argv is not None else sys.argv[1:])],
         "status_counts": {
             s: sum(1 for r in done.values() if r["status"] == s) for s in ("ok", "failed", "skipped")

@@ -3296,6 +3296,20 @@ def _run_stage_b_real(config: DcePipelineConfig, stage_a: Dict[str, Any]) -> Dic
         )
         aif_name = "imported"
 
+    # AIF amplitude: the late-tail level is recorded for every run (before any rescale), so a
+    # study can normalise amplitude across sessions; `aif_scale` then multiplies the plasma AIF.
+    tail_window_min = float(_stage_override(config, "aif_tail_window_min"))
+    if not (math.isfinite(tail_window_min) and tail_window_min > 0.0):
+        raise ValueError(f"aif_tail_window_min must be positive, got {tail_window_min}")
+    tail_frames = timer >= (float(timer[-1]) - tail_window_min)
+    cp_tail_mean_mM = float(np.mean(cp_use[tail_frames]))
+    aif_scale_raw = _stage_override_optional(config, "aif_scale")
+    aif_scale = 1.0 if aif_scale_raw is None else float(aif_scale_raw)
+    if not (math.isfinite(aif_scale) and aif_scale > 0.0):
+        raise ValueError(f"stage_overrides.aif_scale must be a positive number, got {aif_scale_raw}")
+    if aif_scale_raw is not None:
+        cp_use = cp_use * aif_scale
+
     # Only the fitted mode has transition times to mark; raw/imported curves have none.
     figure_paths: Dict[str, str] = {}
     if _to_bool(_stage_override(config, "save_aif_figure"), True):
@@ -3326,6 +3340,9 @@ def _run_stage_b_real(config: DcePipelineConfig, stage_a: Dict[str, Any]) -> Dic
         "time_resolution_min": time_resolution_min,
         "numvoxels": int(ct.shape[1]),
         "import_shift": int(import_shift),
+        "cp_tail_mean_mM": cp_tail_mean_mM,
+        "aif_tail_window_min": tail_window_min,
+        "aif_scale": aif_scale,
         "figure_paths": figure_paths,
         "arrays": {
             "CpROI": cp_roi,

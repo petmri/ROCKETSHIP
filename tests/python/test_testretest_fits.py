@@ -163,3 +163,20 @@ def test_fits_a_fixture_session_and_records_it(tmp_path):
     provenance = json.loads((out / "provenance.json").read_text())
     assert provenance["status_counts"] == {"ok": 1, "failed": 0, "skipped": 0}
     assert provenance["rocketship"]["version"]
+
+
+@pytest.mark.unit
+def test_session_overrides_apply_last_and_a_session_missing_from_the_table_is_skipped(tmp_path):
+    session_dir, staged = make_session(tmp_path, "sub-AB01")
+    table = {"sub-AB01/ses-01": {"blood_t1_ms": 1629.0, "hematocrit": 0.40, "aif_scale": 1.3}}
+
+    config, reason = fits.build_session_config(TEMPLATE, session_dir, staged, tmp_path / "out", (), table)
+    assert reason == ""
+    overrides = config["stage_overrides"]
+    assert overrides["blood_t1_ms"] == 1629.0  # over the cohort's 1664
+    assert overrides["hematocrit"] == 0.40 and overrides["aif_scale"] == 1.3
+    assert overrides["write_qof_maps"] is True
+
+    other_dir, other_staged = make_session(tmp_path, "sub-AB02")
+    config, reason = fits.build_session_config(TEMPLATE, other_dir, other_staged, tmp_path / "out", (), table)
+    assert config is None and "no session_overrides entry for sub-AB02/ses-01" in reason
