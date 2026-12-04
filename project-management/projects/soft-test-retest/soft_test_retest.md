@@ -116,6 +116,11 @@ docstring) and `run_softretest_blood_t1.py scale` (`sqfb-bt1-ampnorm`, from the 
 `cp_tail_mean_mM` of a refit of the measured arm, `sqfb-bt1-measured`). The tables go to
 `run_testretest_fits.py --session-overrides`.
 
+**Ktrans/vp trade-off** (2026-12-04): `tradeoff/` (README there) asks why the arms that raise Ktrans
+ICC lower vp ICC, from the experiment 38 fits plus a simulation: ICC decomposition, a vessel probe
+(Ktrans/vp where true Ktrans is 0), the Ktrans-floor coupling, a tissue-anchored AIF error budget
+and simulated arms with the measured budgets.
+
 Processing arms (preprocessing options, fit settings) use `run_testretest_fits.py` with
 another config, or `run_testretest_processing_variance.py`; preprocessing variants need their
 own DCEPrep run as the base.
