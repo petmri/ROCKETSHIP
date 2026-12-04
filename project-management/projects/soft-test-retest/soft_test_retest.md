@@ -114,7 +114,7 @@ blood T1, or AIF amplitude, per session: `run_softretest_blood_t1.py tables` (ar
 `-roimedian`, `-shrink-phys`, `-shrink-data`, `-outlier`, `-sexhct`, `-subjmean`; definitions in its
 docstring) and `run_softretest_blood_t1.py scale` (`sqfb-bt1-ampnorm`, from the Stage-B
 `cp_tail_mean_mM` of a refit of the measured arm, `sqfb-bt1-measured`). The tables go to
-`run_testretest_fits.py --session-overrides`.
+`run_testretest_fits.py --session-overrides`. Analysis scripts: `blood_t1/` (README there).
 
 **Ktrans/vp trade-off** (2026-12-04): `tradeoff/` (README there) asks why the arms that raise Ktrans
 ICC lower vp ICC, from the experiment 38 fits plus a simulation: ICC decomposition, a vessel probe
